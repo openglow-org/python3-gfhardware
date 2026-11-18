@@ -144,6 +144,8 @@ class LidClosedFailsClosedTest(unittest.TestCase):
         self.tmp = tempfile.NamedTemporaryFile(delete=False)
         self.tmp.write(b'not an evdev node')
         self.tmp.close()
+        # The machine's switch device names itself after the device tree's node.
+        _evdev.ioctl_EVIOCGNAME = lambda fd: 'switches'
 
     def tearDown(self):
         os.unlink(self.tmp.name)
@@ -168,6 +170,20 @@ class LidClosedFailsClosedTest(unittest.TestCase):
         def boom(fd, evtype):
             raise OSError(5, 'EIO')
         self.assertFalse(self._with_bits(boom))
+
+    def test_open_when_the_device_is_not_the_switches(self):
+        # Another input device enumerated at the path: its EV_SW codes are
+        # never read as the machine's, whatever they say.
+        _evdev.ioctl_EVIOCGNAME = lambda fd: 'gpio-keys-polled'
+        self.assertFalse(self._with_bits(lambda fd, evtype: [InputSwitch.SW_DOORS.value]))
+
+    def test_open_when_the_device_name_cannot_be_read(self):
+        # A device that will not say its name is not known to be the
+        # switches: its codes are not read either.
+        def no_name(fd):
+            raise OSError(5, 'EIO')
+        _evdev.ioctl_EVIOCGNAME = no_name
+        self.assertFalse(self._with_bits(lambda fd, evtype: [InputSwitch.SW_DOORS.value]))
 
     def test_open_when_device_missing(self):
         _evdev.ioctl_EVIOCG_bits = lambda fd, evtype: [InputSwitch.SW_DOORS.value]

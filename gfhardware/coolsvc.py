@@ -20,6 +20,9 @@ VERDICT_FILE = '/run/forgefirm/cooling.state'
 # Reader staleness window per the contract: a verdict older than this
 # is no verdict (fire blocked). The engine publishes at 1 Hz.
 VERDICT_MAX_AGE_S = 2.0
+# The flags a reader gates on, each with the value it reads as when it is
+# absent or not a JSON boolean (the contract's fail-safe values).
+VERDICT_FAIL_SAFE = (('fire_ok', False), ('hold', True), ('resume_ok', False), ('armed', False))
 REPORT_PERIOD_S = 1.0
 # localhost: anything slower means forgectrl is wedged - drop the
 # report, the level-triggered refresh retries in a second.
@@ -198,15 +201,23 @@ class CoolingService(Thread):
 
     def verdict(self) -> dict:
         """The engine's current verdict, or None when missing/stale
-        (which readers must treat as fire_ok=False, hold=True)."""
+        (which readers must treat as fire_ok=False, hold=True).
+
+        The age must lie in [0, VERDICT_MAX_AGE_S]: a negative one is a
+        future-dated ts_mono, which would otherwise read as permanently fresh
+        (the C reader has the same guard), and a NaN one (json accepts NaN)
+        is in no range at all. Each flag the readers gate on is a JSON
+        boolean or it takes its fail-safe value, the value an absent key
+        reads as: fire_ok false, hold true, resume_ok false, armed false."""
         try:
             with open(VERDICT_FILE) as f:
                 v = json.load(f)
             age = time.clock_gettime(time.CLOCK_MONOTONIC) - v['ts_mono']
-            # Negative age = future-dated ts_mono, which would otherwise
-            # read as permanently fresh (the C reader has the same guard).
-            if age > VERDICT_MAX_AGE_S or age < 0:
+            if not 0 <= age <= VERDICT_MAX_AGE_S:
                 return None
+            for key, safe in VERDICT_FAIL_SAFE:
+                if key in v and not isinstance(v[key], bool):
+                    v[key] = safe
             return v
         except (OSError, ValueError, KeyError, TypeError):
             return None

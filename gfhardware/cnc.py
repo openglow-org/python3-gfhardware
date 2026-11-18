@@ -68,6 +68,14 @@ class _CNC(object):
         _CNC._command('halt')
 
     @property
+    def button_latch(self) -> int:
+        """The safing chain's button latch: 1 set (emission blocked until a
+        press taken with the lid closed and the laser latch unlocked), 0
+        cleared. A lock of the laser latch, or the lid opening, sets it.
+        Raises OSError or ValueError when it cannot be read."""
+        return int(read_file(SYSFS_GF_BASE + 'cnc/button_latch'))
+
+    @property
     def faults(self) -> str:
         return read_file(SYSFS_GF_BASE + 'cnc/faults')
 

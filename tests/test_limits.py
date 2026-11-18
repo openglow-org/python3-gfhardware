@@ -206,10 +206,19 @@ class VerdictFileTests(unittest.TestCase):
         for body in ('{"seq":1,"ts_mono":%.3f,"fire_ok":true' % now,     # torn: no closing brace
                      '[]\n',                                              # not an object
                      '{"fire_ok":true}\n',                                # no ts_mono
-                     '{"ts_mono":"soon","fire_ok":true}\n'):              # ts_mono not a number
+                     '{"ts_mono":"soon","fire_ok":true}\n',               # ts_mono not a number
+                     '{"ts_mono":NaN,"fire_ok":true}\n'):                 # in no range: never fresh
             with self.subTest(body=body):
                 self.write(body)
                 self.assertIsNone(self.svc.verdict())
+
+    def test_a_flag_that_is_not_a_boolean_reads_as_its_fail_safe_value(self):
+        # The string "true" (or a number) is no JSON boolean: each flag takes
+        # the value its absence reads as.
+        self.write('{"seq":1,"ts_mono":%.3f,"fire_ok":"true","verdict":"OK","hold":0,'
+                   '"resume_ok":1,"armed":"true"}\n' % self.stamp())
+        v = self.svc.verdict()
+        self.assertEqual((v['fire_ok'], v['hold'], v['resume_ok'], v['armed']), (False, True, False, False))
 
 
 if __name__ == '__main__':

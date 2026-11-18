@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <linux/input.h>
 
 #ifndef input_event_sec
@@ -95,6 +96,23 @@ static PyObject * ioctl_EVIOCGRAB(PyObject *self, PyObject *args)
 }
 
 
+// The device's name, as the kernel reports it (EVIOCGNAME)
+static PyObject * ioctl_EVIOCGNAME(PyObject *self, PyObject *args)
+{
+    int fd;
+    char name[MAX_NAME_SIZE];
+
+    if (!PyArg_ParseTuple(args, "i", &fd))
+        return NULL;
+
+    memset(name, 0, sizeof name);
+    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0)
+        return PyErr_SetFromErrno(PyExc_OSError);
+
+    return PyUnicode_DecodeFSDefault(name);
+}
+
+
 static PyObject * ioctl_EVIOCG_bits(PyObject *self, PyObject *args)
 {
     int max, fd, evtype, ret;
@@ -137,6 +155,7 @@ static PyObject * ioctl_EVIOCG_bits(PyObject *self, PyObject *args)
 
 static PyMethodDef MethodTable[] = {
     { "ioctl_EVIOCGRAB",      ioctl_EVIOCGRAB,      METH_VARARGS},
+    { "ioctl_EVIOCGNAME",     ioctl_EVIOCGNAME,     METH_VARARGS, "get the device's name"},
     { "ioctl_EVIOCG_bits",    ioctl_EVIOCG_bits,    METH_VARARGS, "get state of KEY|LED|SND|SW"},
     { "device_read_many",     device_read_many,     METH_VARARGS, "read all available input events from a device" },
 

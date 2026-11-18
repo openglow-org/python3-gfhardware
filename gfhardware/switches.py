@@ -26,21 +26,42 @@ else:
 logger = logging.getLogger(LOGGER_NAME)
 
 
+# The machine's switch device is the device tree's gpio-keys node, which the
+# kernel names after it. The GRBL controller refuses a device of another name
+# at the same path, and so does this reader.
+SWITCH_DEVICE_NAME = 'switches'
+
+
 class InputDevice(object):
     """
     A linux input device from which input events can be read.
     """
     __slots__ = ('path', 'fd')
 
-    def __init__(self, dev):
+    def __init__(self, dev, name: str = SWITCH_DEVICE_NAME):
         """
         Arguments
         ---------
         dev : str|bytes|PathLike
           Path to input device
+        name : str
+          The name the device must report (EVIOCGNAME). Another input
+          device enumerated at the path would have its EV_SW codes read as
+          the machine's switches, so a device of any other name, or one
+          whose name cannot be read, is refused (OSError): nothing is read
+          from it.
         """
         self.path = dev if not hasattr(dev, '__fspath__') else dev.__fspath__()
+        self.fd = -1
         fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            got = evdev.ioctl_EVIOCGNAME(fd)
+        except OSError as e:
+            os.close(fd)
+            raise OSError(errno.ENODEV, '%s: the device name cannot be read (%s)' % (self.path, e))
+        if got != name:
+            os.close(fd)
+            raise OSError(errno.ENODEV, "%s reports '%s', not the '%s' device" % (self.path, got, name))
         self.fd = fd
 
     def __del__(self):

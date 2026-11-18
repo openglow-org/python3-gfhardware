@@ -101,6 +101,17 @@ HOLD_MAX_DEFAULT_S = 1800.0
 # engine publishes every second and a verdict is stale at 2 s, so this
 # covers a stall and not an engine that is gone.
 VERDICT_STALL_GRACE_S = 10.0
+# How long the verdict may be missing mid-run before this process writes the
+# fallback (the loop heater off, the run airflow): a verdict is missing once
+# the file is 2 s old, so this is the engine 3 s silent, past any late
+# publish, and not one missing read. The latch locks at the first missing
+# read; the fallback raises the airflow and takes the heater off, and the
+# kernel's heater lease takes it off after 5 s in any case.
+VERDICT_FALLBACK_S = 1.0
+# How many times the press is asked for again when the one taken did not
+# clear the laser's button latch (a lid that opened and closed again faster
+# than any read, after the press): then the print is canceled.
+PRESS_AGAIN_MAX = 2
 # What the app says about a held print rides on the fault reported just ahead of
 # print:paused. A hold with no fault here reads as a plain pause in the app.
 HOLD_FAULTS = {
@@ -454,11 +465,15 @@ class Machine(BaseMachine):
         # write during a job) reacts on the wake instead of at its next
         # 100 ms tick, so a lid open reaches cnc/stop within a few ms.
         # _button_edges counts presses seen while a job runs (the pause /
-        # resume toggle); _enclosure_edge latches a lid or interlock open
-        # seen by the edge thread until the run loop consumes it.
+        # resume toggle). _enclosure_edges counts the lid and interlock
+        # openings the switch thread has seen, and _enclosure_taken how many
+        # of them the job side has had: each counter has one writer, so an
+        # opening is never cleared unread, however the two threads
+        # interleave (_take_enclosure_edge).
         self._run_wake: Event = Event()
         self._button_edges: int = 0
-        self._enclosure_edge: bool = False
+        self._enclosure_edges: int = 0
+        self._enclosure_taken: int = 0
 
         head = self.head_info()
         set_cfg('MACHINE.HEAD_FIRMWARE', head.version, True)
@@ -508,6 +523,35 @@ class Machine(BaseMachine):
                     return fault
             return None
         return HOLD_FAULTS.get(name)
+
+    def _take_enclosure_edge(self) -> bool:
+        """Whether the lid or the interlock loop has opened since the last
+        take: a lid that opened and closed again between two level reads.
+        The count is read once and recorded as taken, so an opening the
+        switch thread counts after the read is the next take's."""
+        seen = self._enclosure_edges
+        new = seen != self._enclosure_taken
+        self._enclosure_taken = seen
+        return new
+
+    def _forget_enclosure_edges(self) -> None:
+        """Every opening counted so far is taken: none of them is the job's."""
+        self._enclosure_taken = self._enclosure_edges
+
+    @staticmethod
+    def _first_fire_refusal(v) -> Union[str, None]:
+        """Why a verdict permits no first fire, or None. It must be on file,
+        permit fire, and carry the engine's acknowledgment of the armed
+        window (armed): the acknowledgment is the precondition of a window's
+        first fire, so the waits before the run, the run's start and a
+        re-arm read it; inside the run the gate is fire_ok alone."""
+        if v is None:
+            return 'no verdict'
+        if not v.get('fire_ok'):
+            return v.get('verdict') or 'fire not permitted'
+        if not v.get('armed'):
+            return '%s, the armed window not acknowledged' % (v.get('verdict') or 'no verdict name')
+        return None
 
     @staticmethod
     def _ack_waits(v: dict) -> bool:
@@ -582,6 +626,59 @@ class Machine(BaseMachine):
             self._button_edges = 0
         self._latch_refusal_told = False
         return True
+
+    @staticmethod
+    def _button_latch_state(what: str):
+        """The hardware's button latch before a lit start or a lit resume:
+        0 cleared (the press reached the laser: taken with the lock released
+        and the lid closed, and nothing has set it since), 1 set (a lock or a
+        lid opening since; the beam would not reach the work, and the job
+        would play dark to its end), None unreadable, which no caller takes
+        as cleared."""
+        try:
+            latch = cnc.button_latch
+        except (OSError, ValueError) as e:
+            logger.error("%s: the laser's button latch cannot be read (%s)", what, e)
+            return None
+        if latch != 0:
+            logger.warning("%s: the laser's button latch is set - the press did not reach the "
+                           "laser, or the lid opened after it", what)
+            return 1
+        return 0
+
+    def _button_latch_clear(self, what: str) -> bool:
+        return self._button_latch_state(what) == 0
+
+    def _press_reaches_the_laser(self, msg: dict) -> None:
+        """After a print's warm-up, before its run: the press must have
+        cleared the hardware's button latch. A lid that opened and closed
+        again faster than any read after the press set it again. Then the
+        latch is locked and the press asked for again (_arm_for_the_press:
+        the verdict waited out locked, then the latch unlocked) and
+        the warm-up held again after it, up to PRESS_AGAIN_MAX times; a latch
+        that stays set, or cannot be read, cancels the print with the latch
+        locked."""
+        for attempt in range(PRESS_AGAIN_MAX + 1):
+            if self._running_action_cancelled:
+                return
+            latch = self._button_latch_state('the run')
+            if latch == 0:
+                return
+            if latch is None or attempt == PRESS_AGAIN_MAX:
+                break
+            logger.warning('the press did not reach the laser; asking for the press again')
+            self._press_live = False
+            # Locked again first, as every arm starts: the verdict is waited
+            # out with the latch locked (_verdict_wait).
+            self._latch_lock()
+            self._arm_for_the_press(msg)
+            if not self._running_action_cancelled:
+                self._dwell('warm_up')
+        logger.error("the print is canceled: the laser's button latch did not clear")
+        self._latch_lock()
+        cooling_svc.set_armed(False)
+        self._running_action_cancelled = True
+        set_button_color(ButtonColor.OFF)
 
     @staticmethod
     def _pause_ticks() -> tuple:
@@ -741,14 +838,20 @@ class Machine(BaseMachine):
         # out-of-range values fall back, never wait-forever) bounds it, and
         # an opened lid or interlock loop ends it. Timeout, lid, interlock
         # and cloud cancel all lock the latch and disarm before returning.
-        # A verdict that stops permitting fire, or goes missing, ends the
-        # wait too, within one pass, so the latch is not left unlocked
-        # under a closed gate; but it does not end the print, which nobody
-        # has pressed for yet: the button stops asking, the latch is
-        # locked, and _press_again tells the caller to wait the verdict
-        # out and ask again (_arm_for_the_press, whose overall bound,
-        # _arm_until, also ends this wait). Wakes on switch edges, so a
-        # press or a lid open is seen within milliseconds.
+        # A verdict that stops permitting fire, withdraws the engine's
+        # acknowledgment of the armed window (armed false: the airflow no
+        # longer proven, or the machine's button reserved for a prompt on the
+        # control panel), or goes missing, ends the wait too, within one
+        # pass, so the latch is not left unlocked under a closed gate; but
+        # it does not end the print, which nobody has pressed for yet: the
+        # button stops asking, the latch is locked, and _press_again tells
+        # the caller to wait the verdict out and ask again
+        # (_arm_for_the_press, whose overall bound, _arm_until, also ends
+        # this wait). Wakes on switch edges, so a press or a lid open is
+        # seen within milliseconds. The press forgets the lid and loop
+        # openings counted before it: from here to the run, one that opens
+        # and closes again before a level read is still seen (the warm-up
+        # and the run's first pass take it).
         deadline = monotonic() + self._button_timeout_s()
         if self._arm_until is not None and self._arm_until < deadline:
             deadline = self._arm_until
@@ -775,16 +878,17 @@ class Machine(BaseMachine):
             if monotonic() > deadline:
                 abort = 'timed out'
                 break
-            v = cooling_svc.verdict()
-            if v is None or not v.get('fire_ok'):
-                again = v.get('verdict') if v else 'no verdict'
+            again = self._first_fire_refusal(cooling_svc.verdict())
+            if again is not None:
                 break
             if self._button_pressed:
+                self._forget_enclosure_edges()
                 break
             level = switches.get(InputSwitch.SW_BUTTON)
             if level is False:
                 seen_released = True
             elif level and seen_released:
+                self._forget_enclosure_edges()
                 logger.warning('button press seen as a level, not an edge '
                                '(is the switch thread alive?)')
                 break
@@ -1350,6 +1454,7 @@ class Machine(BaseMachine):
             cooling_svc.set_mode('run')
             if msg['action_type'] == 'print':
                 self._dwell('warm_up')
+                self._press_reaches_the_laser(msg)
 
         # Run motion job. Only a print pauses on the button (the factory's
         # print handler is the one that acts on the press); a motion or a
@@ -1497,7 +1602,12 @@ class Machine(BaseMachine):
         unlocked, so it samples the lid, the interlock loop, a service
         cancel and the cooling verdict between slices and ends the job on
         any of them the way the waits around it do: latch locked,
-        disarmed, canceled. The cool-down follows a
+        disarmed, canceled. The lid and the loop are read as levels and as
+        the openings the switch thread counted since the press: a lid that
+        opened and closed again inside one slice set the hardware's button
+        latch, and the job does not start on it. The verdict must permit
+        fire and carry the engine's acknowledgment of the armed window
+        (armed): the first fire waits for it. The cool-down follows a
         finished job and is not supervised.
         """
         keys = {'warm_up': ('MOTION.WARM_UP_DELAY', WARM_UP_DEFAULT_S),
@@ -1526,13 +1636,15 @@ class Machine(BaseMachine):
                     abort = 'canceled'
                 else:
                     abort = self._enclosure_open(self._sw_thread.all_switches())
+                    if abort is None and self._take_enclosure_edge():
+                        abort = 'lid opened'    # opened and closed again between two reads
                 if abort is None:
                     # The latch is unlocked here, the press taken: a verdict
-                    # that stops permitting fire ends the job as the lid does.
-                    v = cooling_svc.verdict()
-                    if v is None or not v.get('fire_ok'):
-                        abort = 'ended by the cooling verdict (%s)' % (
-                            v.get('verdict') if v else 'no verdict')
+                    # that stops permitting fire, or withdraws the armed
+                    # window's acknowledgment, ends the job as the lid does.
+                    why = self._first_fire_refusal(cooling_svc.verdict())
+                    if why is not None:
+                        abort = 'ended by the cooling verdict (%s)' % why
                 if abort is not None:
                     logger.warning('warm up %s - the job does not start', abort)
                     self._latch_lock()
@@ -1811,14 +1923,19 @@ class Machine(BaseMachine):
         overlap = max(0, backtrack - lead)
         if lit:
             # The last look before fire: the press taken with the latch
-            # unlocked and nothing locked since, and a verdict that permits
-            # fire now. Otherwise the run does not start.
-            v = cooling_svc.verdict()
-            if not self._press_live or v is None or not v.get('fire_ok'):
+            # unlocked and nothing locked since, a verdict that permits the
+            # first fire now (fire_ok and the armed window acknowledged),
+            # and the hardware's button latch cleared by that press (a lid
+            # that opened and closed after it set the latch again, and so
+            # does a lock no flag here recorded). Otherwise the run does not
+            # start. The caller has asked for a new press when only the
+            # button latch stood in the way (_press_reaches_the_laser).
+            why = self._first_fire_refusal(cooling_svc.verdict())
+            if not self._press_live or why is not None or not self._button_latch_clear('the run'):
                 logger.error('the run does not start: %s - relocking the laser',
                              'no press was taken with the laser unlocked' if not self._press_live
-                             else 'the cooling verdict does not permit fire (%s)' % (
-                                 v.get('verdict') if v else 'no verdict'))
+                             else 'the cooling verdict does not permit fire (%s)' % why if why
+                             else "the press did not clear the laser's button latch")
                 self._latch_lock()
                 cooling_svc.set_armed(False)
                 self._running_action_cancelled = True
@@ -1828,10 +1945,13 @@ class Machine(BaseMachine):
             # A run that never fires starts locked, whatever lock state it
             # met: the lock costs nothing a motion, a hunt or a park needs.
             self._latch_lock()
+            # The openings counted before the run are no part of it. A lit
+            # run's were forgotten at its press, and one since then is the
+            # run's to take on its first pass.
+            self._forget_enclosure_edges()
         if not self.homing_session:
             set_button_color(ButtonColor.WHITE)
         self._button_edges = 0
-        self._enclosure_edge = False
         self._run_wake.clear()
         cnc.run()
         # Wait for state transition
@@ -1874,6 +1994,10 @@ class Machine(BaseMachine):
         rearm = False
         if progress is not None:
             progress.send(force=True)
+        # The verdict missing while armed: since when, and whether this loop
+        # has written the fallback for it.
+        lost_since = None
+        fallen_back = False
         while True:
             state = cnc.state
             if progress is not None:
@@ -1881,14 +2005,52 @@ class Machine(BaseMachine):
             armed = cooling_svc.armed
             v = cooling_svc.verdict() if armed else None
             v_fire_ok = bool(v and v.get('fire_ok'))
-            v_hold = armed and (v is None or bool(v.get('hold', True)))
+            v_armed = bool(v and v.get('armed'))
+            # A verdict that refuses fire holds the job whether or not it
+            # asks for the hold itself: a run played on under a locked latch
+            # would cut nothing and be reported complete.
+            v_hold = armed and (v is None or bool(v.get('hold', True)) or not v_fire_ok)
             v_resume = bool(v and v.get('resume_ok') and not v.get('hold', True))
+            # The cooling verdict (the cooling-engine contract, the same as
+            # the GRBL controller's). fire_ok gates the beam and acts at once:
+            # the latch, before anything else this pass writes. A hold that
+            # locked the latch spent the press (the lock sets the hardware's
+            # own button latch): its resume is the latch unlocked, the button
+            # breathing, and a new press, waited for as a print paused on the
+            # button waits.
+            if armed and not v_fire_ok and not verdict_latched:
+                verdict_latched = True
+                self._latch_lock()
+                if v is None:
+                    logger.error('cooling verdict lost mid-run; fire blocked, holding')
+                else:
+                    logger.error('cooling verdict pulled fire mid-run: %s (%s)',
+                                 v.get('verdict'), v.get('reason') or 'no reason given')
+            # A verdict gone missing for longer than a late publish is the
+            # engine gone with the laser hot: the loop heater off and the run
+            # airflow written, once per absence, by this process, as nobody
+            # else will now. It is keyed on the verdict's absence, whatever
+            # locked the latch before it.
+            if v is not None:
+                lost_since, fallen_back = None, False
+            elif armed:
+                now = monotonic()
+                if lost_since is None:
+                    lost_since = now
+                elif not fallen_back and now - lost_since >= VERDICT_FALLBACK_S:
+                    fallen_back = True
+                    logger.error('cooling verdict missing for %.1f s mid-run: the loop heater off '
+                                 'and the run airflow written', now - lost_since)
+                    self._safe_steps('the verdict-loss fallback', (
+                        ('turn the loop heater off', WaterPump.heater_off),
+                        ('write the run airflow', cooling_svc.fallback_airflow),
+                    ))
             # The button says what the job is doing: solid white while it
             # moves, breathing while a press would resume it, dark while
             # the engine or the feed holds it (a press under a cooling hold
             # does not resume). It never breathes with the latch locked: a
             # press taken then would not count.
-            lamp = ('breathe' if rearm or (paused and not v_hold and not verdict_latched)
+            lamp = ('breathe' if (rearm or (paused and not v_hold)) and not verdict_latched
                     else 'off' if paused or verdict_held or feed_held else 'white')
             if self.homing_session:
                 pass                        # the GRBL controller's lamp, not the session's
@@ -1915,11 +2077,14 @@ class Machine(BaseMachine):
             if (state is not MachineState.RUNNING and not paused and not feed_held
                     and not verdict_held):
                 break                       # program ended, or the kernel faulted
+            # The openings are taken before the level read: one the switch
+            # thread counts after the take is seen by that read, or taken on
+            # the next pass, never cleared unread.
+            edge = self._take_enclosure_edge()
             switches = self._sw_thread.all_switches()
             enclosure = self._enclosure_open(switches)
-            if enclosure is None and self._enclosure_edge:
+            if enclosure is None and edge:
                 enclosure = 'lid opened'    # an edge the level read already missed
-            self._enclosure_edge = False
             # A locally-aborted run must not report ':completed' to the
             # service: marking the action canceled routes the finish
             # through the ':cancelled' event.
@@ -1942,28 +2107,9 @@ class Machine(BaseMachine):
                     self._wait_kernel_idle()
                 break
 
-            # The cooling verdict (the cooling-engine contract, the same
-            # as the GRBL controller's). fire_ok gates the beam and acts
-            # at once: the latch. hold pauses the job the way the button
-            # does (stop, retrace, hold) and resume_ok picks it back up; a
-            # hold that outlasts its bound cancels the job. A hold that
-            # locked the latch spent the press (the lock sets the hardware's
-            # own button latch): its resume is the latch unlocked, the
-            # button breathing, and a new press, waited for as a print
-            # paused on the button waits. A verdict gone missing is the engine gone
-            # with the laser hot: fire blocked and held, the loop heater
-            # off, and the run airflow written once by this process, as
-            # nobody else will now.
-            if armed and not v_fire_ok and not verdict_latched:
-                verdict_latched = True
-                self._latch_lock()
-                if v is None:
-                    logger.error('cooling verdict lost mid-run; fire blocked, holding')
-                    WaterPump.heater_off()
-                    cooling_svc.fallback_airflow()
-                else:
-                    logger.error('cooling verdict pulled fire mid-run: %s (%s)',
-                                 v.get('verdict'), v.get('reason') or 'no reason given')
+            # The verdict's hold pauses the job the way the button does (stop,
+            # retrace, hold) and resume_ok picks it back up; a hold that
+            # outlasts its bound cancels the job. The latch was locked above.
             # A print paused on the button whose latch was locked under it
             # gets the lock released once the verdict permits fire again:
             # the button breathes only from then, and the press that
@@ -1974,7 +2120,9 @@ class Machine(BaseMachine):
             if verdict_held:
                 if pausable and v:
                     self._fault_report(v)
-                clean = v_resume and v_fire_ok
+                # A held job's resume is a first fire of its window: the
+                # engine's acknowledgment is part of a clean verdict.
+                clean = v_resume and v_fire_ok and v_armed
                 if rearm and not clean:
                     # The verdict closed again before the press (the block
                     # above has locked the latch if it refuses fire).
@@ -1999,6 +2147,22 @@ class Machine(BaseMachine):
                         self._button_edges = 0
                         self._press_live = True
                         go = True
+                if go and lit:
+                    # The press must have reached the laser: a press the
+                    # hardware did not take, or a lock no flag here recorded,
+                    # leaves its button latch set, and the job would resume
+                    # dark. It waits for a new press instead, the latch
+                    # unlocked; a latch that cannot be read ends it.
+                    latch = self._button_latch_state('the resume')
+                    if latch is None:
+                        self._running_action_cancelled = True
+                        aborted = True
+                        break
+                    if latch:
+                        go = False
+                        self._press_live = False
+                        self._button_edges = 0
+                        rearm = True
                 if go:
                     rearm = False
                     logger.info('cooling verdict clean; resuming')
@@ -2061,6 +2225,17 @@ class Machine(BaseMachine):
                 if moved:
                     feed_mark, feed_at = self._feeder.written, now
                 if feed_held:
+                    if moved and lit and self._press_live:
+                        # The resume needs the press to have reached the
+                        # laser; one that did not waits for a new press on
+                        # the verdict's terms, below.
+                        latch = self._button_latch_state('the resume')
+                        if latch is None:
+                            self._running_action_cancelled = True
+                            aborted = True
+                            break
+                        if latch:
+                            self._press_live = False
                     if moved and (v_hold or (lit and not self._press_live)):
                         # The feed is back but the engine holds, or the
                         # latch was locked under the feed's hold and the
@@ -2162,6 +2337,17 @@ class Machine(BaseMachine):
                 if paused:
                     logger.info('button pressed while paused')
                     if lit:
+                        # The press must reach the laser: one the hardware
+                        # did not take resumes nothing, and the job stays
+                        # paused for the next.
+                        latch = self._button_latch_state('the resume')
+                        if latch is None:
+                            self._running_action_cancelled = True
+                            aborted = True
+                            break
+                        if latch:
+                            self._press_live = False
+                            continue
                         self._press_live = True     # taken with the latch unlocked
                     if not self._resume_retraced(resume_lead):
                         self._running_action_cancelled = True
@@ -2352,14 +2538,14 @@ class Machine(BaseMachine):
             else:
                 logger.info('lid opened')
                 send_wss_event(self._q_msg_tx, None, 'lid:opened')
-                self._enclosure_edge = True
+                self._enclosure_edges += 1
                 self._run_wake.set()
         elif event.code == InputSwitch.SW_INTERLOCK:
             # Active = the remote-interlock loop OPENED. Not reported to
             # the service (cloud mode, docs.forgefirm.org); gates the job like the lid.
             if event.val:
                 logger.info('interlock loop opened')
-                self._enclosure_edge = True
+                self._enclosure_edges += 1
                 self._run_wake.set()
             else:
                 logger.info('interlock loop closed')
