@@ -72,10 +72,10 @@ class ReportTests(unittest.TestCase):
         self.svc = CoolingService()
         self.urls = []
 
-        def fake_urlopen(req, timeout=None):
+        def fake_open(req, timeout=None):
             self.urls.append(req.full_url)
             return mock.Mock(close=lambda: None)
-        self.patcher = mock.patch.object(coolsvc.request, 'urlopen', fake_urlopen)
+        self.patcher = mock.patch.object(coolsvc._DIRECT, 'open', fake_open)
         self.patcher.start()
 
     def tearDown(self):

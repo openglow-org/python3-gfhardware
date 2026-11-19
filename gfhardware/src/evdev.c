@@ -44,12 +44,6 @@ static PyObject * device_read_many(PyObject *self, PyObject *args)
     int ret = PyArg_ParseTuple(args, "i", &fd);
     if (!ret) return NULL;
 
-    PyObject* event_list = PyList_New(0);
-    PyObject* py_input_event = NULL;
-    PyObject* sec  = NULL;
-    PyObject* usec = NULL;
-    PyObject* val  = NULL;
-
     struct input_event event[64];
 
     size_t event_size = sizeof(struct input_event);
@@ -62,19 +56,22 @@ static PyObject * device_read_many(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    // Construct a list of event tuples, which we'll make sense of in Python
+    // Construct a list of event tuples, which we'll make sense of in Python.
+    // The list is made once the read has events to put in it, and every
+    // allocation is checked: a failed one drops the batch and raises.
+    PyObject* event_list = PyList_New(0);
+    if (!event_list)
+        return NULL;
     for (unsigned i = 0 ; i < nread/event_size ; i++) {
-        sec  = PyLong_FromLong(event[i].input_event_sec);
-        usec = PyLong_FromLong(event[i].input_event_usec);
-        val  = PyLong_FromLong(event[i].value);
-
-        py_input_event = Py_BuildValue("OOhhO", sec, usec, event[i].type, event[i].code, val);
-        PyList_Append(event_list, py_input_event);
-
+        PyObject* py_input_event = Py_BuildValue("llhhl", (long)event[i].input_event_sec,
+                                                 (long)event[i].input_event_usec,
+                                                 event[i].type, event[i].code, (long)event[i].value);
+        if (!py_input_event || PyList_Append(event_list, py_input_event) != 0) {
+            Py_XDECREF(py_input_event);
+            Py_DECREF(event_list);
+            return NULL;
+        }
         Py_DECREF(py_input_event);
-        Py_DECREF(sec);
-        Py_DECREF(usec);
-        Py_DECREF(val);
     }
 
     return event_list;

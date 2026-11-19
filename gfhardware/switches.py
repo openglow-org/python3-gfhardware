@@ -8,10 +8,12 @@ Based on python-evdev
 Copyright (c) 2012-2016 Georgi Valkov. All rights reserved.
 
 """
+import errno
 import logging
 from time import sleep
 import os
 import select
+import signal
 from threading import Thread
 from typing import Callable
 
@@ -161,7 +163,10 @@ class SwitchMonitor(Thread):
         logger.debug('THREAD START')
         # The button press reaches the run loop only through this thread,
         # so it does not end on an exception: the fault is logged and the
-        # read loop is entered again.
+        # read loop is entered again. A device that is gone (ENODEV, or a
+        # descriptor no longer open, EBADF) never reads again: the process
+        # is ended with its own SIGTERM, whose handler stops the machine,
+        # and the supervisor safes the hardware and starts the client again.
         while not self.stop:
             try:
                 for event in self._input_dev.read_loop():
@@ -172,6 +177,13 @@ class SwitchMonitor(Thread):
                             logger.error('switch monitor dropped events: %s' % str(event))
                     if self.stop:
                         break
+            except OSError as e:
+                if e.errno in (errno.ENODEV, errno.EBADF):
+                    logger.critical('the switch device is gone (%s): ending the client' % e)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    break
+                logger.exception('switch monitor failed; restarting the read loop')
+                sleep(0.5)
             except Exception:
                 logger.exception('switch monitor failed; restarting the read loop')
                 sleep(0.5)

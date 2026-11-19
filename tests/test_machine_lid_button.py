@@ -1990,7 +1990,7 @@ class HeadCaptureTests(unittest.TestCase):
         self.addCleanup(setattr, websocket, 'img_upload', websocket.img_upload)
         websocket.img_upload = lambda session, img, msg: UPLOADS.append(msg['id'])
 
-        def get(url, timeout=None):
+        def get(url, timeout=None, **kw):
             if isinstance(answer, Exception):
                 raise answer
             r = requests.Response()
@@ -2044,6 +2044,38 @@ class HeadCaptureTests(unittest.TestCase):
         with self.assertRaises(OSError):
             self.m._head_image({'id': 5}, self.HCIL)
         self.assertEqual(LEDS.emitters[-1], 'off')
+
+    def test_a_snapshot_goes_to_forgectrl_whatever_proxy_the_environment_names(self):
+        import http.server
+        gfhome_module()
+        import ffmachine
+
+        class Forgectrl(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Length', '6')
+                self.end_headers()
+                self.wfile.write(b'\xff\xd8jpeg')
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(('127.0.0.1', 0), Forgectrl)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with mock.patch.object(sys.modules['gfhardware'], 'Machine', Machine, create=True):
+            cls = type(ffmachine.build_machine())
+        self.addCleanup(set_cfg, 'FORGECTRL.URL', None)
+        set_cfg('FORGECTRL.URL', 'http://127.0.0.1:%d' % srv.server_port)
+        dead = 'http://127.0.0.1:9'     # nothing answers there
+        import requests
+        with mock.patch.dict(os.environ, {'http_proxy': dead, 'HTTP_PROXY': dead, 'all_proxy': dead,
+                                          'ALL_PROXY': dead, 'no_proxy': '', 'NO_PROXY': ''}):
+            try:
+                got = cls._snapshot('lid')
+            except requests.RequestException as e:
+                got = e                 # the request went to the proxy the environment named
+        self.assertEqual(got, b'\xff\xd8jpeg')
 
     def test_a_snapshot_forgectrl_does_not_deliver_fails_with_no_direct_capture(self):
         import requests

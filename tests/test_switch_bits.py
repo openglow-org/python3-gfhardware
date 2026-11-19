@@ -12,7 +12,9 @@ lid chain bit 3, the HV_ENABLE readback bit 4, the remote-interlock loop
 bit 5. Machine._enclosure_open() reads them with their sense: the lid chain
 active is the lid closed, the interlock bit active is the loop open, and
 the HV_ENABLE readback opens nothing. A renumbered or inverted bit fails
-here. This is the agreement of the bit numbers, not a physical read.
+here. This is the agreement of the bit numbers, not a physical read. And a
+switch device that is gone ends the client (its own SIGTERM) instead of a
+read loop retried for ever.
 
 Run:  PYTHONPATH=.:../Glowforge-Utilities python3 -m unittest tests.test_switch_bits
 """
@@ -69,6 +71,41 @@ class SwitchBitsTest(unittest.TestCase):
         self.assertIsNone(Machine._enclosure_open(_switches(doors=True, interlock=False)))
         self.assertIsNone(Machine._enclosure_open(_switches(doors=True, interlock=False, hv_enable=True)),
                           'the HV_ENABLE readback is not an enclosure open')
+
+
+class SwitchDeviceGoneTest(unittest.TestCase):
+    """A switch device that is gone never reads again: the reader ends the
+    client with its own SIGTERM rather than retry the dead descriptor."""
+
+    def test_a_device_that_is_gone_ends_the_client(self):
+        import errno
+        import signal
+        import threading
+        from unittest import mock
+        from gfhardware import switches
+
+        for code in (errno.ENODEV, errno.EBADF):
+            with self.subTest(errno=errno.errorcode[code]):
+                class _Gone:
+                    def read_loop(self):
+                        raise OSError(code, 'gone')
+                        yield               # a generator, as the device's is
+
+                mon = switches.SwitchMonitor.__new__(switches.SwitchMonitor)
+                threading.Thread.__init__(mon, daemon=True)
+                mon._input_dev = _Gone()
+                mon.stop = False
+                mon._event_handler = lambda e: None
+                sent = []
+                with mock.patch.object(switches.os, 'kill', lambda pid, sig: sent.append(sig)), \
+                        mock.patch.object(switches, 'sleep', lambda s: None):
+                    mon.start()
+                    mon.join(timeout=3)
+                    ended = not mon.is_alive()
+                    mon.stop = True
+                    mon.join(timeout=3)
+                self.assertTrue(ended)
+                self.assertEqual(sent, [signal.SIGTERM])
 
 
 if __name__ == '__main__':

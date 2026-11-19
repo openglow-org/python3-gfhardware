@@ -28,6 +28,9 @@ REPORT_PERIOD_S = 1.0
 # report period: a slow answer from the daemon (a snapshot's encode on
 # the single core) costs one report, not five.
 REPORT_TIMEOUT_S = 1.0
+# The reports go straight to forgectrl on this host: no proxy the
+# environment names (http_proxy, all_proxy) may route them elsewhere.
+_DIRECT = request.build_opener(request.ProxyHandler({}))
 # The run airflow a controller writes itself, once, when the verdict goes
 # stale while the laser is armed: the engine is gone with the laser hot,
 # and these are writes nobody else will make now. The same duties the
@@ -170,7 +173,7 @@ class CoolingService(Thread):
             params.update(self._profile)
             params.update(self._limits)
         try:
-            request.urlopen(
+            _DIRECT.open(
                 request.Request('%s?%s' % (self._url, parse.urlencode(params)),
                                 headers=self._headers, method='POST'),
                 timeout=REPORT_TIMEOUT_S).close()

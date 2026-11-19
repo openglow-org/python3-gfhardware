@@ -310,7 +310,9 @@ def build_machine():
                 get_cfg('FORGECTRL.URL') or 'http://127.0.0.1', cam)
             if lamp is not None:
                 url += '&lamp=%d' % lamp
-            rsp = requests.get(url, timeout=45)
+            # Straight to forgectrl on this host: no proxy the environment
+            # names (http_proxy, all_proxy) may route the request elsewhere.
+            rsp = requests.get(url, timeout=45, proxies={'http': None, 'https': None, 'all': None})
             # The privacy gate answers 409 with an explicit reason: the
             # capture refused for the lid, which the caller logs as such.
             if rsp.status_code == 409 and b'lid is open' in rsp.content:
