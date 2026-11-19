@@ -220,6 +220,10 @@ class FakeCNC:
         self.fault_lines = ''
         self.fault_held = False
         self.button_latch_error = None
+        # Called once, at the next read of the state (None: nothing).
+        self.at_state_read = None
+        # Motor settings written under a run, each refused.
+        self.motor_lock_refusals = 0
 
     @property
     def step_freq(self):
@@ -231,7 +235,12 @@ class FakeCNC:
     def set_step_freq(self, v):
         self.writes.append(('step_freq', v))
         self._step_freq = int(v)
-    def set_motor_lock(self, v): self.writes.append(('motor_lock', str(v)))
+    def set_motor_lock(self, v):
+        # The kernel refuses a motor setting under a run (EBUSY).
+        if self._state is MachineState.RUNNING:
+            self.motor_lock_refusals += 1
+            raise OSError(errno.EBUSY, 'EBUSY')
+        self.writes.append(('motor_lock', str(v)))
     def set_x_decay(self, v): pass
     def set_x_current(self, v): self.writes.append(('x_current', v))
     def set_x_mode(self, v): pass
@@ -344,6 +353,9 @@ class FakeCNC:
 
     @property
     def state(self):
+        if self.at_state_read is not None:
+            hook, self.at_state_read = self.at_state_read, None
+            hook()
         if self._state is MachineState.RUNNING:
             if self.underrun_after is not None:
                 self.underrun_after -= 1
@@ -3651,6 +3663,73 @@ class KernelFaultTests(unittest.TestCase):
         action = self.m._action_thread = Action()
         self.m._shutdown()
         self.assertEqual(action.joined, machine_mod.SHUTDOWN_ACTION_JOIN_S)
+
+    def test_cleanup_locks_the_lens_once_the_stop_has_ended(self):
+        # An action that raised mid-run: the stop decelerates for a few
+        # state reads, and the kernel refuses a motor setting until it is
+        # idle. The lens lock waits for that, as the cancel paths' does. No
+        # safing step waits with it: at the wait's first read of the state
+        # the latch is locked, the lens driver rests, the emitters are off,
+        # the feeder is stopped and the cooling engine is disarmed and idle.
+        CNC._state = MachineState.RUNNING
+        CNC.stop_reads = 3
+        CNC.latch = CNC.hw_latch = 0
+        COOL.armed = True
+        COOL.mode = 'run'
+        del LEDS.emitters[:]
+        self.m._feeder = FakeFeeder()
+        seen = []
+        CNC.at_state_read = lambda: seen.append((
+            CNC._state, CNC.latch, ('z_current', 1) in CNC.writes, list(LEDS.emitters),
+            self.m._feeder, CNC.streaming_writes[-1:], COOL.armed, COOL.mode))
+        self.m._action_cleanup()
+        self.assertEqual(seen, [(MachineState.RUNNING, 1, True, ['off'], None, [0], False, 'idle')])
+        self.assertIs(CNC._state, MachineState.IDLE)
+        self.assertIn(('motor_lock', '8'), CNC.writes)
+        self.assertEqual(CNC.motor_lock_refusals, 0)     # written once, after the wait
+
+    def test_cleanup_wait_ends_on_a_fault_and_at_its_bound(self):
+        # The wait for the stop's end is for a run that is decelerating. In
+        # a kernel fault (the stop refused) it ends at its first read of the
+        # state, with no time spent. A run that never ends is given up at
+        # 10 s, and at 1 s in a shutdown (forgectrl kills the controller
+        # 5 s after its SIGTERM). Either way the cleanup goes on: the lens
+        # lock is still written (the kernel refuses it under the run) and
+        # the button is put out, after the wait and the lens lock.
+        self.addCleanup(setattr, LEDS, 'pattern', None)
+        self.addCleanup(setattr, machine_mod, 'set_button_color', machine_mod.set_button_color)
+        clock = MachineClock(self, self.m, horizon=30.0)
+        lamp = []       # each lamp write: the color, the lens locks written and refused, the time
+        machine_mod.set_button_color = lambda color: lamp.append(
+            (color, CNC.writes.count(('motor_lock', '8')), CNC.motor_lock_refusals, clock.elapsed >= 10.0))
+
+        CNC._state = MachineState.FAULT
+        CNC.stop_error = OSError(errno.EPERM, 'EPERM')
+        LEDS.pattern = 'breathe'
+        self.m._action_cleanup()
+        self.assertEqual(clock.elapsed, 0.0)
+        self.assertIs(CNC._state, MachineState.FAULT)
+        self.assertEqual(lamp, [(ButtonColor.OFF, 1, 0, False)])
+
+        del lamp[:]
+        CNC.stop_error = None
+        CNC._state = MachineState.RUNNING
+        CNC.stop_reads = 10 ** 6
+        LEDS.pattern = 'breathe'
+        self.m._action_cleanup()
+        self.assertGreaterEqual(clock.elapsed, 10.0)
+        self.assertLess(clock.elapsed, 10.1)
+        self.assertEqual(lamp, [(ButtonColor.OFF, 1, 1, True)])
+
+        del lamp[:]
+        start = clock.elapsed
+        CNC.run()                   # a run whose stop's ramp never ends, again
+        self.m._shutting_down = True
+        LEDS.pattern = 'breathe'
+        self.m._action_cleanup()
+        self.assertGreaterEqual(clock.elapsed - start, machine_mod.CLEANUP_IDLE_WAIT_S)
+        self.assertLess(clock.elapsed - start, machine_mod.CLEANUP_IDLE_WAIT_S + 0.1)
+        self.assertEqual([c for c, *_ in lamp], [ButtonColor.OFF])
 
     def test_cleanup_puts_the_button_out_last(self):
         # An exception in the button wait or the run loop skips the lamp

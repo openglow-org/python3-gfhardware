@@ -1077,12 +1077,15 @@ class Machine(BaseMachine):
         # latched off. A controlled stop is a no-op when already idle, and
         # is refused in a kernel fault: every step here runs whatever the
         # ones before it did, so the latch relock and the idle report
-        # never depend on the stop.
+        # never depend on the stop. The lens lock and the X and Y hold
+        # currents come after the safing steps and wait for the stop's
+        # deceleration to end, as the cancel paths' does: the kernel refuses
+        # a motor setting under a run (EBUSY), the currents never drop under
+        # motion, and nothing before them waits on the deceleration. The
+        # wait is 10 s, and 1 s in a shutdown.
         self._safe_steps('cleanup', (
             ('stop motion', cnc.stop),
             ('lock the laser latch', self._latch_lock),
-            ('rest X and Y at their hold currents', self._rest_xy),
-            ('lock the lens out of the pulse path', lambda: cnc.set_motor_lock('8')),
             ('rest the lens driver at its hold current', lambda: ZAxis.set_current(ZCur.LOW)),
             ('turn the head emitters off', head_all_led_off),
             ('stop the pulse feeder', self._stop_feeder),
@@ -1091,6 +1094,10 @@ class Machine(BaseMachine):
             ('disarm the cooling engine', lambda: cooling_svc.set_armed(False)),
             ('report idle to the cooling engine', lambda: cooling_svc.set_mode('idle')),
             ('clear the job limits', cooling_svc.clear_limits),
+            ('wait for the stop to end', lambda: self._wait_kernel_idle(
+                CLEANUP_IDLE_WAIT_S if self._shutting_down else 10.0)),
+            ('lock the lens out of the pulse path', lambda: cnc.set_motor_lock('8')),
+            ('rest X and Y at their hold currents', self._rest_xy),
             ('put the button out', self._lamp_off),
             ('write the header capture of an action that raised', self._write_pending_capture),
         ))
@@ -1099,9 +1106,9 @@ class Machine(BaseMachine):
         """X and Y at their hold currents, for an action that ended with a
         job's run currents still on the drivers (an exception past the run
         configuration skips the idle one). Called from the cleanup, after
-        its stop and its latch lock, and after the stop's ramp: the
-        currents never drop under a kernel that still plays, or under one
-        whose state cannot be read. They are written with the kernel idle,
+        its stop and its latch lock, and after its wait for the stop's
+        ramp: the currents never drop under a kernel that still plays, or
+        under one whose state cannot be read. They are written with the kernel idle,
         and in the states that are stops of their own (a fault, an
         underrun, disabled). The values are the header's, or the factory's
         hold values where it gives none. The kernel is not reset here: a
@@ -1109,7 +1116,6 @@ class Machine(BaseMachine):
         ramp plays."""
         if not self._run_currents:
             return
-        self._wait_kernel_idle(CLEANUP_IDLE_WAIT_S)
         state = cnc.state
         if state in (MachineState.RUNNING, MachineState.UNKNOWN):
             logger.error('cleanup: the kernel %s; X and Y stay at the run currents',
