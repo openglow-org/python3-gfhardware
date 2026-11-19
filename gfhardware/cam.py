@@ -27,10 +27,11 @@ the frame size and the manual exposure/gain come from the profile of whichever
 driver bound on that camera's I2C bus (see _SENSORS).
 
 PRIVACY GATE: capture() refuses unless the lid is closed. forgectrl enforces the
-same rule on the path everything normally takes; this is the second enforcement
-point, for the callers that reach V4L2 directly -- the cloud client's fallback
-when forgectrl is unreachable, and the capture utility. Both cameras are gated,
-and the check fails closed (see gfhardware.switches.lid_closed).
+same rule on the path the cloud clients take; this is the second enforcement
+point, for the callers that reach V4L2 directly: the capture utility and a
+standalone Machine. The lid is read before anything is touched, again just
+before the frame and once after it. Both cameras are gated, and the check fails
+closed (see gfhardware.switches.lid_closed).
 """
 import logging
 import os
@@ -89,10 +90,12 @@ _HFLIP = 1
 #   bus    -- I2C bus the sensor sits on (its media entity is resolved by
 #             address, so this works whichever sensor is fitted)
 #   muxpad -- video-mux sink pad the sensor is wired to
-#   lamp   -- sysfs attribute for that camera's illumination LED (raw PIC /
-#             head register, 10-bit PWM, read+write, no fade)
+#   lamp   -- sysfs attribute for that camera's illumination LED, read and
+#             written: the lid lamp through its LED trigger's target (the
+#             0-255 level the trigger owns and maps to the PWM), the head
+#             white LED as its raw head register
 _CAMERAS = {
-    GFCAM_LID:  {'bus': 0, 'muxpad': 0, 'lamp': SYSFS_GF_BASE + 'pic/lid_led'},
+    GFCAM_LID:  {'bus': 0, 'muxpad': 0, 'lamp': '/sys/class/leds/lid_led/target'},
     GFCAM_HEAD: {'bus': 3, 'muxpad': 1, 'lamp': SYSFS_GF_BASE + 'head/white_led'},
 }
 
@@ -289,7 +292,10 @@ def capture(cam_sel: int = GFCAM_LID, exposure: int = None, gain: int = None,
     (sensor_geometry() reports it).
 
     Raises LidOpen if the lid is not closed: neither camera captures with the
-    enclosure open, and an unreadable lid counts as open.
+    enclosure open, and an unreadable lid counts as open. The lid is read
+    before anything is touched, again just before the frame is taken and
+    once more after it: a lid that reads open at either end discards the
+    frame.
     """
     if cam_sel not in _CAMERAS:
         raise ValueError('cam_sel must be GFCAM_LID (0) or GFCAM_HEAD (1)')
@@ -329,8 +335,13 @@ def capture(cam_sel: int = GFCAM_LID, exposure: int = None, gain: int = None,
     write_attr(lamp, illumination)
     try:
         time.sleep(_SETTLE_S)
-        return grab(_capture_device(), profile['width'], profile['height'],
-                    _HFLIP, profile['depth'])
+        if not lid_closed():
+            raise LidOpen('lid opened before the frame: the cameras only capture with the lid closed')
+        frame = grab(_capture_device(), profile['width'], profile['height'],
+                     _HFLIP, profile['depth'])
+        if not lid_closed():
+            raise LidOpen('lid opened during the frame: the frame is discarded')
+        return frame
     finally:
         write_attr(lamp, previous if previous is not None else 0)
 

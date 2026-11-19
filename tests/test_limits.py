@@ -109,11 +109,20 @@ class ReportTests(unittest.TestCase):
         self.svc.report()
         self.assertNotIn('coolant_max_c', self.params())
 
+    def test_the_armed_window_rides_every_report(self):
+        # The engine acknowledges an armed window only from the report.
+        self.svc.set_armed(True)
+        self.svc.report()
+        self.assertEqual(self.params()['armed'], '1')
+        self.svc.set_armed(False)
+        self.svc.report()
+        self.assertEqual(self.params()['armed'], '0')
+
 
 # The document as the engine publishes it: the keys in its order, the
 # booleans, ts_mono to the millisecond, the trailing newline.
 ENGINE_FORM = ('{"seq":%d,"ts_mono":%.3f,"fire_ok":%s,"verdict":"%s","hold":%s,'
-               '"resume_ok":%s,"armed":%s,"reason":"%s","down_c":%.2f,"up_c":%.2f}\n')
+               '"resume_ok":%s,"armed":%s,"ack_wait":%s,"reason":"%s","down_c":%.2f,"up_c":%.2f}\n')
 
 
 def _b(v):
@@ -144,10 +153,10 @@ class VerdictFileTests(unittest.TestCase):
         return math.floor(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000) / 1000 - age_s
 
     def publish(self, fire_ok=True, verdict='OK', hold=False, armed=True, reason='',
-                age_s=0.0, seq=1):
+                age_s=0.0, seq=1, ack_wait=False):
         # resume_ok is the hold's complement, as the engine derives it.
         self.write(ENGINE_FORM % (seq, self.stamp(age_s), _b(fire_ok), verdict, _b(hold),
-                                  _b(not hold), _b(armed), reason, 21.3, 21.1))
+                                  _b(not hold), _b(armed), _b(ack_wait), reason, 21.3, 21.1))
 
     def write(self, body):
         # Atomic replace, as the engine publishes.
@@ -168,6 +177,14 @@ class VerdictFileTests(unittest.TestCase):
         v = self.svc.verdict()
         self.assertEqual((v['fire_ok'], v['hold'], v['resume_ok'], v['verdict']),
                          (False, True, False, 'WARMUP'))
+
+    def test_a_fault_waiting_for_its_acknowledgment_reads_as_one(self):
+        # The engine's ack_wait, in its place in the document, reaches the
+        # client as the boolean the button wait and the arm read.
+        self.publish(fire_ok=False, verdict='FIRE', hold=True, ack_wait=True)
+        self.assertIs(self.svc.verdict()['ack_wait'], True)
+        self.publish()
+        self.assertIs(self.svc.verdict()['ack_wait'], False)
 
     def test_the_window_is_two_seconds_on_the_monotonic_clock(self):
         self.publish(age_s=1.9)

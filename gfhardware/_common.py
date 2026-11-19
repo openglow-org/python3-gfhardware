@@ -26,9 +26,6 @@ AxisPosition = namedtuple('AxisPosition', ['steps', 'mm', 'inch'])
 HeadInfo = namedtuple('HeadInfo', ['hardware_id', 'serial', 'version'])
 Position = namedtuple('Position', ['x', 'y', 'z', 'bytes'])
 PulsPosition = namedtuple('PulsPosition', ['total', 'processed'])
-SDMA = namedtuple('SDMA', ['pc', 'rpc', 'spc', 'epc', 't', 'sf', 'df', 'lm', 'r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6',
-                           'r7', 'mda', 'msa', 'ms', 'md', 'pda', 'psa', 'ps', 'pd', 'ca', 'cs', 'dda', 'dsa', 'ds',
-                           'dd', 'sc0', 'sc1', 'sc2', 'sc3', 'sc4', 'sc5', 'sc6', 'sc7'])
 SwitchEvent = namedtuple('SwitchEvent', ['sec', 'usec', 'type', 'code', 'val'])
 Temperature = namedtuple('Temperature', ['raw', 'C', 'F'])
 
@@ -139,7 +136,7 @@ def load_installed_extension(name: str):
 
 __all__ = [
     # Constants
-    'LOGGER_NAME', 'PULS_DEVICE', 'SDMA', 'SYSFS_GF_BASE', 'SWITCH_DEVICE', 'TEMP_SENSORS', 'XY_STEP_PER_MM',
+    'LOGGER_NAME', 'PULS_DEVICE', 'SYSFS_GF_BASE', 'SWITCH_DEVICE', 'TEMP_SENSORS', 'XY_STEP_PER_MM',
     'Z_STEP_PER_MM',
     # Enums
     'ButtonColor', 'Dir', 'EventCode', 'InputSwitch', 'MachineState', 'Microstep', 'SynCode', 'ZCur',

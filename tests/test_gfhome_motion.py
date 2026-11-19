@@ -102,6 +102,32 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(any(m.startswith('homing complete') for m in said), said)
 
+    def test_a_bad_frame_does_not_end_the_session(self):
+        # Not JSON, nested past the decoder's depth, not an object, and a
+        # dispatch that raises: each is skipped, and the session homes.
+        self.ends = self.whole
+        frames = ['not json', '[' * 100000 + ']' * 100000, '[1, 2]', '"text"',
+                  json.dumps({'action_type': 'boom', 'status': 'ready'})]
+        connect = gfhome.ws_connect
+
+        def bad_first(q_rx, q_tx, session):
+            for raw in frames:
+                q_rx.put(raw)
+            return connect(q_rx, q_tx, session)
+        gfhome.ws_connect = bad_first
+        dispatch = gfhome.dispatch_action
+
+        def raising(machine, msg, allow_print):
+            if msg['action_type'] == 'boom':
+                raise RuntimeError('handler bug')
+            return dispatch(machine, msg, allow_print)
+        gfhome.dispatch_action = raising
+        try:
+            rc, said = self.home()
+        except Exception as e:
+            self.fail('a bad frame ended the session: %r' % e)
+        self.assertEqual(rc, 0)
+
     def test_a_cancelled_motion_is_not_homed(self):
         # The run stopped short (the cooling engine's stop, a fault): the
         # client records the counters it reached and ends ':cancelled'.

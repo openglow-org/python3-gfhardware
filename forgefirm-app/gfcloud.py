@@ -11,9 +11,13 @@ keeps grblHAL down while this daemon runs.
 
 Reconnects (fresh single-use ws_token) and 401 re-auth are handled in
 gfutilities. On SIGTERM the service loop stops and the machine is shut
-down safe (laser latched, steppers disabled, deadman released). If the
-WebSocket thread itself dies, the service loop ends the same way and
-this process exits; the supervisor starts it again.
+down safe (motion stopped, laser latched, head emitters off, the cooling
+engine told idle). The device fd is the supervisor's and stays open. Past
+this process, the supervisor's reap stops motion, locks the latch and
+writes head/safe (the measuring laser and the UV LED off), and the next
+client's start turns the head emitters off too. If the WebSocket thread
+itself dies, the service loop ends the same way and this process exits; the
+supervisor starts it again.
 
 Offline: with --offline, or while the marker file OFFLINE_MARKER exists
 at start, the machine runs under gfutilities' OfflineService instead: no

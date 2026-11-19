@@ -833,10 +833,7 @@ class Machine(BaseMachine):
 
     def _head_image(self, msg: dict, settings: dict = None) -> None:
         logger.info('capturing Head Image')
-        # settings is None for plain head-image requests (only lidar/hunt
-        # requests carry HCil); unconditional indexing crashed those requests.
-        if settings and settings.get('HCil') is not None:
-            set_head_led_from_pulse(settings['HCil'])
+        self._before_head_light()
         # exposure/gain come from the per-camera defaults in gfhardware.cam; the
         # cloud's HCex/HCga are factory-scale (1/16-line units differ) and would
         # under-expose on mainline.
@@ -844,17 +841,61 @@ class Machine(BaseMachine):
         # torch off - added white light washes out the measure-laser dot and
         # can break the cloud's focus/hunt analysis.
         # try/finally: a failed capture must never leave the measure laser
-        # lit with no owner (it was just armed from HCil above).
+        # lit with no owner (it is armed from HCil here).
         try:
+            # settings is None for plain head-image requests (only lidar/hunt
+            # requests carry HCil).
+            if settings and settings.get('HCil') is not None:
+                set_head_led_from_pulse(settings['HCil'])
+            # A shutdown or a cancel that came while it was lit: the
+            # finally puts it out, and nothing is captured.
+            self._refuse_if_stopping()
             img = cam.capture(cam.GFCAM_HEAD, illumination=0)
         finally:
             head_all_led_off()
+        self._upload_head_image(img, msg)
+
+    def _before_head_light(self) -> None:
+        """Refuse a head capture before the measuring laser is lit from
+        HCil: the cameras capture only with the lid closed, so a capture
+        refused for a lid already open never lights it, and a client that
+        is shutting down, or an action that is canceled, takes no image.
+        Each variant reads the stop again right after the light
+        (_refuse_if_stopping), inside the try whose finally puts it out."""
+        if not lid_closed():
+            logger.warning('head image refused: the lid is open')
+            raise cam.LidOpen('the lid is open; the cameras capture only with it closed')
+        self._refuse_if_stopping()
+
+    def _refuse_if_stopping(self) -> None:
+        """No head image for a client that is shutting down or an action
+        that is canceled."""
+        if self._shutting_down or self._running_action_cancelled:
+            raise RuntimeError('the action is stopping: the head image is not taken')
+
+    def _upload_head_image(self, img: bytes, msg: dict) -> None:
+        """Upload a head image, unless the client is shutting down or the
+        action was canceled: the shutdown turns the head emitters off under a
+        capture in flight, so its image may lack the measuring laser's dot,
+        and a canceled action's image is not wanted. Neither is sent."""
+        if self._shutting_down or self._running_action_cancelled:
+            raise RuntimeError('the action is stopping: the head image is not uploaded')
         logger.info('uploading Head Image')
         img_upload(self._session, img, msg)
-        if get_cfg('LOGGING.SAVE_SENT_IMAGES'):
-            logger.info('saving Head Image')
+        self._save_sent(img, msg)
+
+    @staticmethod
+    def _save_sent(img: bytes, msg: dict) -> None:
+        """The debug copy of an uploaded image (LOGGING.SAVE_SENT_IMAGES). A
+        copy that cannot be written is logged: the image is uploaded and the
+        action stands."""
+        if not get_cfg('LOGGING.SAVE_SENT_IMAGES'):
+            return
+        try:
             with open('%s/%s.jpeg' % (get_cfg('LOGGING.DIR'), msg['id']), 'wb') as f:
                 f.write(img)
+        except OSError as e:
+            logger.warning('the sent image is not saved: %s', e)
 
     def head_info(self) -> HeadInfo:
         (hw_id, serial, version, r5, r6) = read_file(SYSFS_GF_BASE + 'head/info').splitlines()
@@ -894,9 +935,12 @@ class Machine(BaseMachine):
         crashes): stop motion, lock the laser latch, extinguish the head
         emitters, drop the pulse-device registration, and last put the
         button out, so a wait or a run that ended in an exception does not
-        leave it breathing or white. The deadman fd
-        itself is closed by _motion's with-block - when a crash happens
-        mid-run, that close is what fires the kernel dead man's switch."""
+        leave it breathing or white. Past this process, under forgectrl's
+        broker its reap stops motion, locks the latch and writes head/safe
+        (the measuring laser and the UV LED off); standalone, the device's
+        final close locks the latch, and its dead man's switch stops a
+        running job and takes the same head steps. The next client's start
+        also turns the head emitters off."""
         # cnc.stop() first: a crashed action must not leave the gantry
         # running the rest of the program unsupervised with only the beam
         # latched off. A controlled stop is a no-op when already idle, and
@@ -916,6 +960,7 @@ class Machine(BaseMachine):
             ('report idle to the cooling engine', lambda: cooling_svc.set_mode('idle')),
             ('clear the job limits', cooling_svc.clear_limits),
             ('put the button out', self._lamp_off),
+            ('write the header capture of an action that raised', self._write_pending_capture),
         ))
 
     def _lamp_off(self) -> None:
@@ -942,7 +987,15 @@ class Machine(BaseMachine):
         # The latch is locked before anything else is written: a process
         # starts on the latch its predecessor left, and nothing this one
         # does before its first print's own unlock needs it open.
-        self._latch_lock()
+        try:
+            self._latch_lock()
+        finally:
+            # The head emitters start dark, whatever the lock did: a
+            # predecessor killed under a head capture can leave the
+            # measuring laser lit.
+            self._safe_steps('initialize', (
+                ('turn the head emitters off', self._head_emitters_off_at_start),
+            ))
         self._sw_thread.start()
         # Setup machine. The thermal posture (pump, TEC, heater, fans)
         # belongs to the forgectrl cooling engine; this client only
@@ -972,6 +1025,23 @@ class Machine(BaseMachine):
         # its fault, and the machine's record at the service would keep it.
         for fault in sorted(set(HOLD_FAULTS.values()) | {f for _, f in AIRFLOW_FAULTS}):
             send_wss_event(self._q_msg_tx, None, 'fault:%s:reset' % fault)
+
+    @staticmethod
+    def _head_emitters_off_at_start() -> None:
+        """The head emitters off, tried up to five times 20 ms apart: the
+        head's bus can refuse a write for a moment after a start. A head
+        that is not there (ENOENT) is not tried again."""
+        for attempt in range(5):
+            try:
+                head_all_led_off()
+                return
+            except OSError as e:
+                if e.errno == errno.ENOENT:
+                    logger.info('no head to turn the emitters off on (%s)', e)
+                    return
+                if attempt == 4:
+                    raise
+                sleep(0.02)
 
     @staticmethod
     def _enable() -> None:
@@ -1011,10 +1081,7 @@ class Machine(BaseMachine):
         img = cam.capture(cam.GFCAM_LID, illumination=lamp)
         logger.info('uploading Lid Image')
         img_upload(self._session, img, msg)
-        if get_cfg('LOGGING.SAVE_SENT_IMAGES'):
-            logger.info('saving Lid Image')
-            with open('%s/%s.jpeg' % (get_cfg('LOGGING.DIR'), msg['id']), 'wb') as f:
-                f.write(img)
+        self._save_sent(img, msg)
 
     def _motion(self, msg: dict, lid_gated: bool = True) -> None:
         logger.info('start motion')
@@ -1067,23 +1134,26 @@ class Machine(BaseMachine):
         # it is lifted for the motion and put back after. And the head's Z
         # driver rests at its hold current, at which the lens rises two
         # steps into the service's ramp and stalls: the motion runs at the
-        # drive current, and the hold current returns at idle.
-        cnc.set_motor_lock('0')
-        ZAxis.enable()
-        ZAxis.set_current(ZCur.HIGH)
+        # drive current, and the hold current returns at idle. Both come
+        # after the download, just before the feed starts: the download can
+        # take seconds, and the lens is not held at its drive current while
+        # nothing moves.
         # Download puls file from service. It stays in memory: the service
         # compresses the stream tens to one, so even a job hours long is a
         # few MB held, nothing written to the eMMC, and the ring is fed from
         # it as it drains. Held in memory is why the size guards exist: they
         # bound this process, not the length of a job (which the feed no
-        # longer caps). Both are forgefirm.conf keys; 0 lifts either.
-        logger.info('loading motion file from %s' % msg['motion_url'])
+        # longer caps). Both are forgefirm.conf keys; 0 lifts either. A
+        # cancel or a shutdown ends the download at its next piece. The
+        # URL's query is a signed credential: the log shows the rest.
+        logger.info('loading motion file from %s' % str(msg['motion_url']).split('?', 1)[0])
         stats, source = fetch_motion(
             self._session, msg['motion_url'],
             warn_bytes=max(0, int(_conf_float('pulse_warn_threshold_bytes',
                                               PULSE_WARN_BYTES))),
             reject_bytes=max(0, int(_conf_float('pulse_reject_threshold_bytes',
-                                                PULSE_REJECT_BYTES))))
+                                                PULSE_REJECT_BYTES))),
+            should_stop=lambda: self._running_action_cancelled or self._shutting_down)
         if not stats:
             # Rejected before anything reached the ring (bad magic, a short
             # or unusable header, or more body than this machine will hold;
@@ -1115,7 +1185,10 @@ class Machine(BaseMachine):
             # Fill the ring before the operator is asked for the button, so a
             # job that cannot be loaded fails before the laser is ever armed.
             # Only a print fires: a motion's or a hunt's feed refuses any
-            # FIRE byte before the ring.
+            # FIRE byte before the ring. The lens joins the pulse path first.
+            cnc.set_motor_lock('0')
+            ZAxis.enable()
+            ZAxis.set_current(ZCur.HIGH)
             self._feeder = PulseFeeder(source, pulse_dev,
                                        fire_allowed=msg['action_type'] == 'print')
             self._feeder.start()
@@ -1137,7 +1210,6 @@ class Machine(BaseMachine):
                 logger.info('cool down skipped: the print was captured, not run')
             else:
                 logger.info('start cool down')
-                self._config_from_pulse('cool_down', self._motion_stats['header_data'])
                 cooling_svc.set_mode('cooldown')
                 self._dwell('cool_down')
                 logger.info('end cool-down temps: %s' % str(temp_sensor.all))
@@ -1163,9 +1235,16 @@ class Machine(BaseMachine):
             super().motion(msg)
         finally:
             self._fault_clear()
-            captured, self._captured = self._captured, None
-            if captured is not None:
-                self._write_capture(*captured)
+        # An action that raised gets its terminal event (':failed') from the
+        # action thread after this returns: its capture waits for the
+        # cleanup that follows that event.
+        self._write_pending_capture()
+
+    def _write_pending_capture(self) -> None:
+        """Write the header capture a print left, once."""
+        captured, self._captured = getattr(self, '_captured', None), None
+        if captured is not None:
+            self._write_capture(*captured)
 
     def _capture_header(self, path: str, msg: dict, limits: dict) -> None:
         """One pulse header for the setup record: every scalar tag
@@ -1477,7 +1556,7 @@ class Machine(BaseMachine):
         Returns the unhandled keys, sorted.
         """
         applied = {k for k, s in MACHINE_SETTINGS.items()
-                   if s.idle or s.run or s.cool_down}
+                   if s.idle or s.run}
         known = applied.union(HEADER_CHECKED_KEYS, LIFECYCLE_KEYS, LIMIT_TAGS, INERT_LIMIT_TAGS)
         logger.info('job lifecycle keys: %s',
                     ' '.join('%s=%s' % (k, header.get(k, '-')) for k in LIFECYCLE_KEYS))
@@ -2193,7 +2272,13 @@ class Machine(BaseMachine):
         # or past the converter's rail, or under 0 C) and a loop under 0 C
         # read the -273.15 sentinel, which must not pass as a loop fit to
         # run, gated on the lid or not. The log names which, from the count.
-        reading = temp_sensor.water_2
+        # A read that fails (the PIC lost, an I/O error, a value that is not
+        # a number) is no reading either: unsafe.
+        try:
+            reading = temp_sensor.water_2
+        except (OSError, ValueError) as e:
+            logger.info('coolant sensor cannot be read (%s); unsafe to move', e)
+            return False
         if reading.C <= -100:
             logger.info('coolant sensor reads invalid (%s; %s); unsafe to move'
                         % (coolant_no_reading(reading.raw) or 'no reading', reading))
@@ -2218,6 +2303,9 @@ class Machine(BaseMachine):
         self._safe_steps('shutdown', (
             ('stop motion', cnc.stop),
             ('lock the laser latch', self._latch_lock),
+            # Before the wait below: forgectrl's kill can come first, and a
+            # head capture in flight may have the measuring laser lit.
+            ('turn the head emitters off', head_all_led_off),
         ))
         thread = getattr(self, '_action_thread', None)
         if thread is not None and thread.is_alive():

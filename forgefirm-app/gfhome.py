@@ -15,9 +15,11 @@ controller sets Z from the edge's focal height (the focus card's number)
 and the park.
 
 The grblHAL-glowforge controller invokes this for $H when
-homing_mode = gfcloud is set in /data/forgefirm/forgefirm.conf, releasing
-/dev/glowforge for the duration of the run. It can also be run by hand
-(with the controller stopped or its homing session active). The same
+homing_mode = gfcloud is set in /data/forgefirm/forgefirm.conf, handing
+it the controller's /dev/glowforge fd (GF_PULSE_FD) for the duration of
+the run. Run by hand it has no inherited fd and opens the device itself,
+which works only while nothing holds it: under forgectrl's broker the
+device is always held, so there the controller's $H is the way in. The same
 shared config supplies optional identity overrides (gf_serial /
 gf_password; the fuse identity is the fallback), managed from the
 forgectrl UI. The service hostname is always derived from whichever
@@ -293,7 +295,7 @@ def home(machine, args) -> int:
                              args.start_timeout)
                 return 2
 
-            busy = bool(machine.running_action_id)
+            busy = machine.running_action_id is not None
             if busy:
                 last_activity = now
             elif in_flight:
@@ -342,11 +344,20 @@ def home(machine, args) -> int:
                 break
 
             try:
-                msg = json.loads(q_rx.get(timeout=0.5))
+                raw = q_rx.get(timeout=0.5)
             except queue.Empty:
                 continue
-            except ValueError:
-                logger.warning('unparseable service message')
+            # One bad frame never ends the session: not one that is not
+            # JSON (a frame nested past the decoder's depth raises
+            # RecursionError), not one that is not an object, and not one
+            # whose dispatch raises.
+            try:
+                msg = json.loads(raw)
+            except Exception as e:
+                logger.warning('unparseable service message (%s)', type(e).__name__)
+                continue
+            if not isinstance(msg, dict):
+                logger.warning('non-object service message')
                 continue
             last_activity = time.monotonic()
             logger.info('service action: %s (%s)',
@@ -354,7 +365,11 @@ def home(machine, args) -> int:
             # Homing borrows the service only for camera homing; a print must
             # never run inside a homing session (allow_print=False). The
             # answer is the action's name; the session's result stays its own.
-            answer = dispatch_action(machine, msg, allow_print=False)
+            try:
+                answer = dispatch_action(machine, msg, allow_print=False)
+            except Exception:
+                logger.exception('action dispatch failed; continuing')
+                continue
             if answer in PULS_ACTIONS:
                 in_flight = answer
     finally:

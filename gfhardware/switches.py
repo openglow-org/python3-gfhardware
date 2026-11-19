@@ -177,9 +177,6 @@ class SwitchMonitor(Thread):
                 sleep(0.5)
         logger.debug('THREAD EXIT')
 
-    def switch_state(self, switch: InputSwitch) -> bool:
-        return self.all_switches().get(switch, None)
-
     def all_switches(self) -> dict:
         return self._input_dev.switch_states()
 

@@ -4,6 +4,7 @@ Written by Scott Wiederhold
 https://community.openglow.org
 SPDX-License-Identifier:    MIT
 """
+import errno
 import logging
 
 from gfhardware._common import *
@@ -15,9 +16,26 @@ BUTTON_LED = '/sys/class/leds/button_led_%s/'
 
 
 def head_all_led_off() -> None:
-    set_head_mhs_laser(0)
-    set_head_uv_led(0)
-    set_head_white_led(0)
+    """The measuring laser, the UV LED and the white LED off. Each is
+    written whatever the writes before it did; a write that fails is
+    raised once all three have been tried, as one OSError whose errno is
+    ENOENT when every failure was ENOENT (no head), else that of the first
+    failure with an errno other than ENOENT (EIO when none has one)."""
+    failed, errnos = [], []
+    for name, write in (('measure_laser', set_head_mhs_laser),
+                        ('uv_led', set_head_uv_led),
+                        ('white_led', set_head_white_led)):
+        try:
+            write(0)
+        except Exception as e:
+            failed.append('%s (%s)' % (name, e))
+            errnos.append(getattr(e, 'errno', None))
+    if failed:
+        if all(n == errno.ENOENT for n in errnos):
+            code = errno.ENOENT
+        else:
+            code = next((n for n in errnos if n not in (None, errno.ENOENT)), errno.EIO)
+        raise OSError(code, 'head emitters not turned off: %s' % ', '.join(failed))
 
 
 def set_button_color(color: ButtonColor) -> None:

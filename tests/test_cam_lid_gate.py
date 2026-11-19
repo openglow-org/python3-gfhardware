@@ -8,14 +8,14 @@ SPDX-License-Identifier:    MIT
 Host tests for the camera privacy gate in gfhardware: neither camera
 captures unless the lid is closed.
 
-This is the second enforcement point. forgectrl gates the path everything
-normally takes, but the cloud client falls back to a direct V4L2 grab when
-the daemon is unreachable, and the capture utility never goes through it at
-all -- so gfhardware.cam.capture() has to refuse on its own, and refuse
-before it configures the pipeline or touches the lamp.
+This is the second enforcement point. forgectrl gates the path the cloud
+clients take, but the direct V4L2 grab (the capture utility) never goes
+through it at all -- so gfhardware.cam.capture() has to refuse on its own,
+and refuse before it configures the pipeline or touches the lamp.
 
-Two things are proven here:
+Three things are proven here:
   * capture() refuses with the lid open, and nothing is touched when it does
+  * a lid that opens around the frame discards the frame
   * switches.lid_closed() fails CLOSED - an unreadable lid reads as open
 
 Run:  PYTHONPATH=. python3 -m unittest tests.test_cam_lid_gate
@@ -66,7 +66,8 @@ class CaptureGateTest(unittest.TestCase):
             ('_media_ctl', lambda *a: self.touched.append(('media-ctl',) + a) or ''),
             ('_v4l2_ctl', lambda *a: self.touched.append(('v4l2-ctl',) + a)),
             ('write_attr', lambda *a: self.touched.append(('write_attr',) + a)),
-            ('read_file', lambda *a: self.touched.append(('read_file',) + a) or '0'),
+            # The lamp's level before the capture: what it is put back to.
+            ('read_file', lambda *a: self.touched.append(('read_file',) + a) or '200'),
             ('grab', lambda *a: self.touched.append(('grab',) + a) or b'\xff\xd8\xff\xd9'),
         ):
             self._orig[name] = getattr(cam_mod, name)
@@ -108,6 +109,32 @@ class CaptureGateTest(unittest.TestCase):
         kinds = [t[0] for t in self.touched]
         self.assertIn('grab', kinds, 'a permitted capture never reached the grabber')
         self.assertIn('v4l2-ctl', kinds, 'the sensor was never configured')
+        # The lid lamp goes through its trigger's target, and is put back.
+        lamp = [t for t in self.touched if t[0] == 'write_attr']
+        self.assertEqual(lamp, [('write_attr', '/sys/class/leds/lid_led/target', 132),
+                                ('write_attr', '/sys/class/leds/lid_led/target', 200)])
+
+    def test_a_lid_opened_around_the_frame_discards_it(self):
+        def media_ctl(*args):
+            if args and args[0] == '-p':
+                return 'entity 1: ov5648 0-0036 (1 pad, 1 link)\n'
+            return '/dev/video0'
+        cam_mod._media_ctl = media_ctl
+        self._orig['_SETTLE_S'] = cam_mod._SETTLE_S
+        cam_mod._SETTLE_S = 0
+        for opens in ('before the frame', 'during the frame'):
+            reads = []
+
+            def lid(*a, **kw):
+                reads.append(1)
+                # the up-front read, then the one before the frame, then after
+                return len(reads) < (2 if opens == 'before the frame' else 3)
+            cam_mod.lid_closed = lid
+            self.touched.clear()
+            with self.assertRaises(cam_mod.LidOpen, msg=opens):
+                cam_mod.capture(cam_mod.GFCAM_LID)
+            writes = [t for t in self.touched if t[0] == 'write_attr']
+            self.assertEqual(writes[-1][2], 200, opens)        # the lamp put back
 
 
 class LidClosedFailsClosedTest(unittest.TestCase):
@@ -145,6 +172,52 @@ class LidClosedFailsClosedTest(unittest.TestCase):
     def test_open_when_device_missing(self):
         _evdev.ioctl_EVIOCG_bits = lambda fd, evtype: [InputSwitch.SW_DOORS.value]
         self.assertFalse(switches_mod.lid_closed(self.tmp.name + '-missing'))
+
+
+class SwitchReaderTests(unittest.TestCase):
+    """The thread that carries the lid and the button to the cloud client."""
+
+    def test_an_unknown_code_does_not_end_the_reader(self):
+        button = InputSwitch.SW_BUTTON.value
+        _evdev.device_read_many = lambda fd: [(0, 0, 5, button, 1), (0, 0, 5, 99, 1),
+                                              (0, 0, 5, button, 0)]
+        dev = switches_mod.InputDevice.__new__(switches_mod.InputDevice)
+        dev.fd = -1
+        try:
+            got = [(e.code, e.val) for e in dev.read()]
+        except ValueError as e:
+            self.fail('an unknown code ended the reader: %s' % e)
+        self.assertEqual(got, [(InputSwitch.SW_BUTTON, True), (InputSwitch.SW_BUTTON, False)])
+
+    def test_the_switch_thread_survives_an_exception(self):
+        # A read that raises once: the thread reads again, and the press
+        # after it still reaches the handler.
+        mon = switches_mod.SwitchMonitor.__new__(switches_mod.SwitchMonitor)
+        switches_mod.Thread.__init__(mon, daemon=True)
+        mon.stop = False
+        press = switches_mod.SwitchEvent(0, 0, 5, InputSwitch.SW_BUTTON, True)
+        calls = []
+
+        class Dev:
+            def read_loop(self):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise OSError(5, 'EIO')
+                yield press
+        mon._input_dev = Dev()
+        seen = []
+
+        def handler(event):
+            seen.append(event)
+            mon.stop = True
+        mon._event_handler = handler
+        saved = switches_mod.sleep
+        switches_mod.sleep = lambda s: None
+        try:
+            mon.run()
+        finally:
+            switches_mod.sleep = saved
+        self.assertEqual(seen, [press])
 
 
 if __name__ == '__main__':

@@ -517,7 +517,9 @@ def _install_fakes():
             fake_sw.handler = handler
             return fake_sw
     sw_mod.SwitchMonitor = SwitchMonitor
-    sw_mod.__all__ = ['SwitchMonitor']
+    # The camera privacy gate's own lid read, as the switch thread sees it.
+    sw_mod.lid_closed = lambda dev=None: bool(fake_sw.all_switches()[InputSwitch.SW_DOORS])
+    sw_mod.__all__ = ['SwitchMonitor', 'lid_closed']
 
     leds_mod = types.ModuleType('gfhardware.leds')
     leds_mod.button_colors = []
@@ -525,9 +527,12 @@ def _install_fakes():
     leds_mod.set_button_breathe = lambda: leds_mod.button_colors.append('breathe')
     leds_mod.pattern = None             # what button_pattern() reads; None: unreadable
     leds_mod.button_pattern = lambda: leds_mod.pattern
-    leds_mod.head_all_led_off = lambda: None
+    # The head emitters' writes, in order: 'off' for all three, ('lit', v)
+    # for the measuring laser lit from a capture's HCil.
+    leds_mod.emitters = []
+    leds_mod.head_all_led_off = lambda: leds_mod.emitters.append('off')
     leds_mod.set_lid_led = lambda v: None
-    leds_mod.set_head_led_from_pulse = lambda v: None
+    leds_mod.set_head_led_from_pulse = lambda v: leds_mod.emitters.append(('lit', v))
     leds_mod.__all__ = ['set_button_color', 'set_button_breathe', 'button_pattern', 'head_all_led_off',
                         'set_lid_led',
                         'set_head_led_from_pulse']
@@ -587,9 +592,13 @@ def _install_fakes():
     z_mod.ZAxis = ZAxis
 
     cam_mod = types.ModuleType('gfhardware.cam')
-    cam_mod.GFCAM_HEAD = 0
-    cam_mod.GFCAM_LID = 1
+    cam_mod.GFCAM_LID = 0           # the module's own values
+    cam_mod.GFCAM_HEAD = 1
     cam_mod.captures = []
+
+    class LidOpen(Exception):
+        pass
+    cam_mod.LidOpen = LidOpen
 
     def _capture(cam_sel=1, **kw):
         cam_mod.captures.append((cam_sel, kw))
@@ -1018,14 +1027,35 @@ class RunLoopTests(unittest.TestCase):
         # Machine time keeps the program's end ahead of the press.
         clock = MachineClock(self, self.m)
 
-        def end_it():
+        def end_then_press():
+            # One step: the program's end, then the press on it.
             CNC.processed = CNC.total
-        clock.at(0.049, end_it)
-        clock.press(0.05)
+            SW._edge(InputSwitch.SW_BUTTON, True)
+            SW._edge(InputSwitch.SW_BUTTON, False)
+        clock.at(0.05, end_then_press)
         aborted = self.m._run_loop(pausable=True)
         self.assertFalse(aborted)
         self.assertNotIn(('resume', -2000), CNC.writes)
         self.assertEqual(job_events(), [])
+
+    def test_the_pause_is_reported_once_the_retrace_has_played_out(self):
+        # A backward run slower than the stop: the app hears of the pause
+        # only once the kernel is idle again, never under the retrace.
+        clock = MachineClock(self, self.m)
+        CNC.backtrack_reads = 50
+        left = []
+        send = machine_mod.send_wss_event
+        self.addCleanup(setattr, machine_mod, 'send_wss_event', send)
+
+        def record(q, action_id, event):
+            if event == 'print:paused':
+                left.append(CNC._reads_left)
+            send(q, action_id, event)
+        machine_mod.send_wss_event = record
+        clock.press(0.05)
+        clock.at(3.0, lambda: setattr(self.m, '_running_action_cancelled', True))
+        self.m._run_loop(pausable=True)
+        self.assertEqual(left, [0])
 
     def test_the_retrace_walks_what_the_ring_holds_and_leads_by_it(self):
         # With the factory distances (2000 back, a 1950 lead: a 50-tick
@@ -1310,13 +1340,12 @@ class ButtonWaitTests(unittest.TestCase):
     def test_interlock_open_cancels_the_wait(self):
         # The loop's level ends the wait at once, not the wait's own bound.
         self._short_timeout()
-        SW.open_interlock(delay=0.05)
-        t0 = time.monotonic()
+        clock = MachineClock(self, self.m)
+        clock.at(0.05, lambda: SW._edge(InputSwitch.SW_INTERLOCK, True))
         self.m._button_wait({'id': 42})
-        dt = time.monotonic() - t0
         self.assertTrue(self.m._running_action_cancelled)
         self.assertIn(('laser_latch', 1), CNC.writes)
-        self.assertLess(dt, 0.5, 'the wait ran to its bound (%.3f s)' % dt)
+        self.assertLess(clock.elapsed, 0.2, 'the wait ran to its bound (%.3f s)' % clock.elapsed)
 
     def test_press_with_lid_open_does_not_arm(self):
         SW.word[InputSwitch.SW_DOORS] = False
@@ -1417,6 +1446,38 @@ class StartGateTests(unittest.TestCase):
         self._coolant(-273.15)
         self.assertFalse(self.m._safe_to_move())
         self.assertFalse(self.m._safe_to_move(lid_gated=False))
+
+    def test_a_configured_bound_out_of_its_range_falls_back(self):
+        # forgefirm.conf's hold bound (60 to 7200 s) and button timeout (1 to
+        # 3600 s): a value outside its range is the default, never itself.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        conf = os.path.join(tmp.name, 'forgefirm.conf')
+        self.addCleanup(setattr, machine_mod, 'MACHINE_CONF', machine_mod.MACHINE_CONF)
+        machine_mod.MACHINE_CONF = conf
+        for value, hold, button in (('10', 1800.0, 10.0), ('1000000', 1800.0, 300.0),
+                                    ('0.5', 1800.0, 300.0), ('600', 600.0, 600.0)):
+            with open(conf, 'w') as f:
+                f.write('cloud_hold_max_s = %s\nlaser_button_timeout_s = %s\n' % (value, value))
+            self.assertEqual(self.m._hold_max_s(), hold, value)
+            self.assertEqual(self.m._button_timeout_s(), button, value)
+
+    def test_a_coolant_sensor_that_cannot_be_read_does_not_move(self):
+        # A PIC lost at run time answers EIO: the read is no reading, and
+        # the start is refused, not crashed.
+        self.addCleanup(setattr, machine_mod, 'temp_sensor', machine_mod.temp_sensor)
+        for fault in (OSError(errno.EIO, 'EIO'), ValueError("invalid literal for int(): 'x'")):
+            class Lost:
+                @property
+                def water_2(self, fault=fault):
+                    raise fault
+            machine_mod.temp_sensor = Lost()
+            for lid_gated in (True, False):
+                try:
+                    safe = self.m._safe_to_move(lid_gated=lid_gated)
+                except (OSError, ValueError) as e:
+                    self.fail('the read escaped the gate: %r' % e)
+                self.assertFalse(safe, fault)
 
     def _real_coolant(self, raw):
         self.addCleanup(setattr, machine_mod, 'temp_sensor', machine_mod.temp_sensor)
@@ -1701,6 +1762,41 @@ class FeedWatchdogTests(unittest.TestCase):
         # Held, then given up on: the job never claims to have finished.
         self.assertEqual(job_events(), ['print:paused'])
 
+    def test_a_ring_whose_room_cannot_be_read_is_not_a_stalled_feed(self):
+        # An unreadable free counter is no room: the watchdog does not trip.
+        clock = MachineClock(self, self.m)
+        self.addCleanup(setattr, machine_mod, '_room_at', machine_mod._room_at)
+        machine_mod._room_at = -1e9
+        self.addCleanup(setattr, CNC, 'free', CNC.free)
+
+        def unreadable(self):
+            raise OSError(errno.EIO, 'EIO')
+        with mock.patch.object(FakeCNC, 'free', property(unreadable), create=True):
+            del CNC.__dict__['free']
+            CNC.run_reads = 12                      # the program ends on its own
+            self.m._feeder = FakeFeeder(written=1000)
+            aborted = self.m._run_loop(pausable=True)
+        self.assertFalse(aborted)
+        self.assertNotIn(('stop', 1), CNC.writes)
+        self.assertEqual(job_events(), [])
+
+    def test_a_feed_that_keeps_stalling_cancels_the_job(self):
+        # Three holds are ridden out; the fourth stall cancels the job: a
+        # feed that keeps stalling is sawing the material.
+        clock = MachineClock(self, self.m, horizon=20.0)
+        self.addCleanup(setattr, machine_mod, '_room_at', machine_mod._room_at)
+        machine_mod._room_at = -1e9
+        machine_mod.FEED_RECOVER_S = 5.0
+        feeder = FakeFeeder(written=1000)
+        self.m._feeder = feeder
+        for k in range(4):
+            clock.at(0.6 + k, lambda: setattr(feeder, 'moving', True))
+            clock.at(0.8 + k, lambda: setattr(feeder, 'moving', False))
+        aborted = self.m._run_loop(pausable=True)
+        self.assertTrue(aborted)
+        self.assertTrue(self.m._running_action_cancelled)
+        self.assertEqual(job_events().count('print:paused'), 3)
+
     def test_a_full_ring_is_not_a_stalled_feed(self):
         # The feeder has written nothing for the whole run because there is
         # no room to write into. That is a healthy feed with a full window,
@@ -1823,7 +1919,7 @@ class JobLifecycleTests(unittest.TestCase):
 
     def test_every_declared_key_has_a_reason_and_no_applier(self):
         applied = {k for k, s in machine_mod.MACHINE_SETTINGS.items()
-                   if s.idle or s.run or s.cool_down}
+                   if s.idle or s.run}
         for key, why in machine_mod.DECLARED_IGNORED.items():
             self.assertEqual(len(key), 4, key)
             self.assertTrue(why, key)
@@ -1854,6 +1950,195 @@ class LidLampTests(unittest.TestCase):
         self.m._lid_image({'id': 3}, {'LCfl': 0})
         self.assertEqual(self.lamp(), 0)
         self.assertEqual(UPLOADS, [3])
+
+    def test_a_sent_image_whose_copy_cannot_be_kept_still_stands(self):
+        self.addCleanup(set_cfg, 'LOGGING.SAVE_SENT_IMAGES', None)
+        self.addCleanup(set_cfg, 'LOGGING.DIR', None)
+        set_cfg('LOGGING.SAVE_SENT_IMAGES', True)
+        set_cfg('LOGGING.DIR', os.path.join(tempfile.gettempdir(), 'no-such-dir', 'x'))
+        try:
+            self.m._lid_image({'id': 3}, None)
+        except OSError as e:
+            self.fail('the copy that could not be kept failed the action: %s' % e)
+        self.assertEqual(UPLOADS, [3])
+
+
+class HeadCaptureTests(unittest.TestCase):
+    """The measuring laser around a head capture, in the hardware machine
+    and in the cloud client's machine, whose captures come from forgectrl.
+    HCil 1072693248 is the value that lights it."""
+
+    HCIL = {'HCil': 1072693248}
+
+    def setUp(self):
+        CNC.__init__()
+        SW.__init__()
+        COOL.__init__()
+        del CAM.captures[:]
+        del UPLOADS[:]
+        del LEDS.emitters[:]
+        self.m = make_machine()
+        del LEDS.emitters[:]
+
+    def forgectrl_machine(self, answer):
+        """The cloud client's machine, each snapshot answered by `answer`
+        (a status and a body, or an exception to raise)."""
+        gfhome_module()
+        import ffmachine
+        from gfutilities.service import websocket
+        import requests
+        self.addCleanup(setattr, websocket, 'img_upload', websocket.img_upload)
+        websocket.img_upload = lambda session, img, msg: UPLOADS.append(msg['id'])
+
+        def get(url, timeout=None):
+            if isinstance(answer, Exception):
+                raise answer
+            r = requests.Response()
+            r.status_code, r._content = answer
+            return r
+        # The package here is the bare one the fakes stand in: give it the
+        # machine its __init__ would export.
+        with mock.patch.object(sys.modules['gfhardware'], 'Machine', Machine, create=True):
+            cls = type(ffmachine.build_machine())
+
+        class Answered(cls):
+            def _snapshot(self, cam, lamp=None):
+                with mock.patch.object(requests, 'get', get):
+                    return cls._snapshot(cam, lamp)
+        m = Answered()
+        del LEDS.emitters[:]
+        return m
+
+    def test_a_capture_the_lid_refuses_never_lights_the_measuring_laser(self):
+        SW.word[InputSwitch.SW_DOORS] = False
+        for m in (self.m, self.forgectrl_machine((200, b'\xff\xd8jpeg'))):
+            with self.subTest(machine=type(m).__name__):
+                del LEDS.emitters[:]
+                with self.assertRaises(machine_mod.cam.LidOpen):
+                    m._head_image({'id': 5}, self.HCIL)
+                self.assertNotIn(('lit', self.HCIL['HCil']), LEDS.emitters)
+        self.assertEqual(CAM.captures, [])
+        self.assertEqual(UPLOADS, [])
+
+    def test_every_way_out_of_a_head_capture_leaves_the_emitters_off(self):
+        def boom(cam_sel=1, **kw):
+            raise OSError(errno.EIO, 'EIO')
+        self.addCleanup(setattr, CAM, 'capture', CAM.capture)
+        cases = [('direct, captured', self.m, None),
+                 ('forgectrl, captured', self.forgectrl_machine((200, b'\xff\xd8jpeg')), None),
+                 ('forgectrl, refused for the lid', self.forgectrl_machine((409, b'lid is open')),
+                  machine_mod.cam.LidOpen),
+                 ('forgectrl, no frame', self.forgectrl_machine((503, b'failed')), Exception)]
+        for name, m, raises in cases:
+            with self.subTest(name):
+                del LEDS.emitters[:]
+                if raises is None:
+                    m._head_image({'id': 5}, self.HCIL)
+                else:
+                    with self.assertRaises(raises):
+                        m._head_image({'id': 5}, self.HCIL)
+                self.assertEqual(LEDS.emitters[0], ('lit', self.HCIL['HCil']), name)
+                self.assertEqual(LEDS.emitters[-1], 'off', name)
+        del LEDS.emitters[:]
+        CAM.capture = boom
+        with self.assertRaises(OSError):
+            self.m._head_image({'id': 5}, self.HCIL)
+        self.assertEqual(LEDS.emitters[-1], 'off')
+
+    def test_a_snapshot_forgectrl_does_not_deliver_fails_with_no_direct_capture(self):
+        import requests
+        for answer in ((503, b'snapshot capture failed'), (409, b'busy'), (200, b'not a jpeg'),
+                       requests.ConnectionError('refused')):
+            m = self.forgectrl_machine(answer)
+            for capture in (m._lid_image, m._head_image):
+                with self.subTest(answer=answer, capture=capture.__name__):
+                    with self.assertRaises(Exception):
+                        capture({'id': 5}, None)
+        self.assertEqual(CAM.captures, [])
+        self.assertEqual(UPLOADS, [])
+
+    def test_a_stop_that_comes_while_the_laser_is_lit_ends_the_capture_dark(self):
+        # The stop lands just as HCil lights the measuring laser: no capture
+        # or snapshot follows, nothing is uploaded, and the laser goes out.
+        self.addCleanup(setattr, machine_mod, 'set_head_led_from_pulse',
+                        machine_mod.set_head_led_from_pulse)
+        self.addCleanup(setattr, LEDS, 'set_head_led_from_pulse', LEDS.set_head_led_from_pulse)
+        for flag in ('_shutting_down', '_running_action_cancelled'):
+            holder = {}
+
+            def lit_into_a_stop(v, flag=flag):
+                LEDS.emitters.append(('lit', v))
+                setattr(holder['m'], flag, True)
+            machine_mod.set_head_led_from_pulse = lit_into_a_stop
+            LEDS.set_head_led_from_pulse = lit_into_a_stop
+            forgectrl = self.forgectrl_machine((200, b'\xff\xd8jpeg'))
+            snapshots = []
+            snapshot = forgectrl._snapshot
+            forgectrl._snapshot = lambda cam, lamp=None: (snapshots.append(cam), snapshot(cam, lamp))[1]
+            for m in (make_machine(), forgectrl):
+                with self.subTest(flag=flag, machine=type(m).__name__):
+                    m._running_action_cancelled = False
+                    holder['m'] = m
+                    del LEDS.emitters[:]
+                    del CAM.captures[:]
+                    with self.assertRaises(RuntimeError):
+                        m._head_image({'id': 5}, self.HCIL)
+                    self.assertEqual(LEDS.emitters, [('lit', self.HCIL['HCil']), 'off'])
+                    self.assertEqual(CAM.captures, [])
+            self.assertEqual(snapshots, [])
+        self.assertEqual(UPLOADS, [])
+
+    def test_a_head_image_taken_during_shutdown_is_not_uploaded(self):
+        # A shutdown already begun lights nothing and captures nothing; one
+        # that begins under the capture sends no image.
+        machines = (self.m, self.forgectrl_machine((200, b'\xff\xd8jpeg')))
+        for m in machines:
+            with self.subTest(machine=type(m).__name__, shutdown='before'):
+                del LEDS.emitters[:]
+                del CAM.captures[:]
+                m._shutting_down = True
+                with self.assertRaises(RuntimeError):
+                    m._head_image({'id': 5}, self.HCIL)
+                self.assertNotIn(('lit', self.HCIL['HCil']), LEDS.emitters)
+                self.assertEqual(CAM.captures, [])
+                m._shutting_down = False
+        self.addCleanup(setattr, CAM, 'capture', CAM.capture)
+
+        def capture_into_shutdown(cam_sel=1, **kw):
+            self.m._shutting_down = True
+            return b''
+        CAM.capture = capture_into_shutdown
+        forgectrl = machines[1]
+        snapshot = forgectrl._snapshot
+
+        def snapshot_into_shutdown(cam, lamp=None):
+            forgectrl._shutting_down = True
+            return snapshot(cam, lamp)
+        forgectrl._snapshot = snapshot_into_shutdown
+        for m in machines:
+            with self.subTest(machine=type(m).__name__, shutdown='during'):
+                del LEDS.emitters[:]
+                with self.assertRaises(RuntimeError):
+                    m._head_image({'id': 5}, self.HCIL)
+                self.assertEqual(LEDS.emitters[-1], 'off')
+                m._shutting_down = False
+        # A cancel under the capture sends no image either.
+
+        def capture_into_cancel(cam_sel=1, **kw):
+            self.m._running_action_cancelled = True
+            return b''
+        CAM.capture = capture_into_cancel
+
+        def snapshot_into_cancel(cam, lamp=None):
+            forgectrl._running_action_cancelled = True
+            return snapshot(cam, lamp)
+        forgectrl._snapshot = snapshot_into_cancel
+        for m in machines:
+            with self.subTest(machine=type(m).__name__, cancel='during'):
+                m._running_action_cancelled = False
+                with self.assertRaises(RuntimeError):
+                    m._head_image({'id': 5}, self.HCIL)
+        self.assertEqual(UPLOADS, [])
 
 
 class ProgressTests(unittest.TestCase):
@@ -2041,8 +2326,17 @@ class FeederExitTests(unittest.TestCase):
         self._feeder_cls = machine_mod.PulseFeeder
         self._sleep = machine_mod.sleep
         self._conf = machine_mod._conf_float
-        machine_mod.fetch_motion = lambda s, url, warn_bytes=0, reject_bytes=0: (
-            {'header_data': {'STfr': 10000}}, self.Source())
+        self.downloads = []
+
+        self.download_calls = []
+
+        def fetch(*args, **kwargs):
+            # Where the kernel's writes stood when the download ran, and
+            # what the download was told to ask.
+            self.download_calls.append((args, kwargs))
+            self.downloads.append((len(CNC.writes), kwargs.get('should_stop')))
+            return {'header_data': {'STfr': 10000}}, self.Source()
+        machine_mod.fetch_motion = fetch
         machine_mod.PulseFeeder = self._make_feeder
         machine_mod.sleep = lambda s: None
         self.parks = []
@@ -2065,6 +2359,55 @@ class FeederExitTests(unittest.TestCase):
     @staticmethod
     def _print():
         return {'id': 42, 'action_type': 'print', 'motion_url': 'x'}
+
+    def test_the_client_calls_fetch_motion_as_the_library_takes_it(self):
+        # The call binds to the library's own fetch_motion: a pairing with a
+        # Glowforge-Utilities that lacks a keyword fails here, not on a print.
+        import inspect
+        from gfutilities.service import websocket as gfu_websocket
+        fetch = machine_mod.fetch_motion
+
+        def loading(*a, **kw):
+            got = fetch(*a, **kw)
+            self.m._running_action_cancelled = True     # the job ends at once
+            return got
+        machine_mod.fetch_motion = loading
+        self.m._motion_locked({'id': 42, 'action_type': 'motion', 'motion_url': 'x'}, None)
+        args, kwargs = self.download_calls[0]
+        try:
+            inspect.signature(gfu_websocket.fetch_motion).bind(*args, **kwargs)
+        except TypeError as e:
+            self.fail('the client calls fetch_motion as the library does not take: %s' % e)
+
+    def test_the_download_ends_on_a_cancel_and_the_lens_waits_for_it(self):
+        # A cancel or a shutdown reaches a download in progress, and the
+        # lens joins the pulse path at its drive current only after it.
+        fetch = machine_mod.fetch_motion
+
+        def loading(*a, **kw):
+            got = fetch(*a, **kw)
+            self.m._running_action_cancelled = True     # the job ends at once
+            return got
+        machine_mod.fetch_motion = loading
+        url = 'https://storage.example/job?Signature=SECRET'
+        with self.assertLogs('openglow', level='INFO') as logs:
+            self.m._motion_locked({'id': 42, 'action_type': 'motion', 'motion_url': url}, None)
+        # The signed URL's query is a credential: never in the log.
+        self.assertFalse([r for r in logs.output if 'SECRET' in r])
+        at, should_stop = self.downloads[0]
+        self.assertTrue(callable(should_stop), 'the download was given no stop to ask')
+        lens = [i for i, w in enumerate(CNC.writes)
+                if w[0] in ('motor_lock', 'z_current', 'z_enable')]
+        self.assertTrue(lens and min(lens) >= at, CNC.writes)
+        self.m._running_action_cancelled = False
+        self.m._shutting_down = False
+        self.assertFalse(should_stop())
+        self.m._running_action_cancelled = True
+        self.assertTrue(should_stop())
+        self.m._running_action_cancelled = False
+        self.m._shutting_down = True
+        self.assertTrue(should_stop())
+        self.m._shutting_down = False
 
     def _assert_feeder_stopped_before_the_park(self):
         w = CNC.writes
@@ -2503,16 +2846,16 @@ class FeederExitTests(unittest.TestCase):
 
     # -- the warm-up is supervised ----------------------------------------
     def test_a_lid_opened_during_the_warm_up_cancels_at_once(self):
-        machine_mod.sleep = self._sleep                  # a real warm-up
         set_cfg('MOTION.WARM_UP_DELAY', '3')
         set_cfg('MOTION.COOL_DOWN_DELAY', '0')           # the cancel's tail is not the point
         try:
             CNC.xy_steps = (0, 0)
-            SW.press(delay=0.05)
-            SW.open_lid(delay=0.35)                      # inside the warm-up
-            t0 = time.monotonic()
+            clock = MachineClock(self, self.m)           # a warm-up on machine time
+            clock.press(0.05)
+            clock.at(0.35, lambda: (SW._edge(InputSwitch.SW_DOORS, False),    # inside the warm-up
+                                    SW._edge(InputSwitch.SW_DOOR1, False)))
             self.m._motion_locked(self._print(), None)
-            took = time.monotonic() - t0
+            took = clock.elapsed
         finally:
             set_cfg('MOTION.WARM_UP_DELAY', None)
             set_cfg('MOTION.COOL_DOWN_DELAY', None)
@@ -2751,6 +3094,117 @@ class KernelFaultTests(unittest.TestCase):
         self.assertNotIn('print:return_to_home:succeeded', job_events())
         self.assertIn(('stop', 1), CNC.writes)
         self.assertIn(('laser_latch', 1), CNC.writes)
+
+    def test_the_head_emitters_go_dark_at_the_start_and_before_the_shutdown_waits(self):
+        # A predecessor killed under a head capture can leave the measuring
+        # laser lit, and the supervisor's kill can come before the shutdown's
+        # wait for the action ends. One log holds the latch and emitter
+        # writes in the order they are made, each emitters-off with the
+        # stop flags it was written under.
+        self.addCleanup(setattr, machine_mod, 'head_all_led_off', machine_mod.head_all_led_off)
+        self.addCleanup(setattr, machine_mod, 'sleep', machine_mod.sleep)
+        self.addCleanup(setattr, CNC, 'laser_latch', CNC.laser_latch)
+        machine_mod.sleep = lambda s: None
+        real_latch, real_off = CNC.laser_latch, machine_mod.head_all_led_off
+        writes = []
+        fails = []          # the errnos the next emitter writes raise
+
+        def latch(v):
+            writes.append(('latch', v))
+            real_latch(v)
+
+        def off():
+            writes.append(('off', self.m._shutting_down, self.m._running_action_cancelled))
+            if fails:
+                raise OSError(fails.pop(0), 'head bus')
+            real_off()
+
+        def offs():
+            return [w for w in writes if w[0] == 'off']
+        CNC.laser_latch = latch
+        machine_mod.head_all_led_off = off
+        # The start: the latch first, then the emitters.
+        self.m._initialize()
+        self.assertEqual(writes[:2], [('latch', 1), ('off', False, False)])
+        # A latch lock that raises still leaves the emitters dark.
+        del writes[:]
+
+        def refused(v):
+            raise OSError(errno.EIO, 'EIO')
+        CNC.laser_latch = refused
+        with self.assertRaises(OSError):
+            self.m._initialize()
+        self.assertEqual(offs(), [('off', False, False)])
+        CNC.laser_latch = latch
+        # Failed writes are tried again, and the start goes on past five.
+        for failing, tries in (([errno.EIO] * 2, 3), ([errno.EIO] * 5, 5)):
+            del writes[:]
+            fails[:] = failing
+            try:
+                self.m._initialize()
+            except OSError as e:
+                self.fail('the start ended on the head emitters (%d failures): %s'
+                          % (len(failing), e))
+            self.assertEqual(len(offs()), tries)
+        # The shutdown: its stop flags are set before its emitters-off, and
+        # the off comes before the wait for the action.
+        seen = []
+
+        class Action:
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                seen.append(offs())
+        self.m._action_thread = Action()
+        del writes[:]
+        self.m._shutdown()
+        self.assertEqual(seen, [[('off', True, True)]])
+
+    def test_the_start_up_emitters_off_is_tried_again_unless_there_is_no_head(self):
+        # Up to five tries, 20 ms apart; ENOENT (no head) ends them at once.
+        self.addCleanup(setattr, machine_mod, 'head_all_led_off', machine_mod.head_all_led_off)
+        self.addCleanup(setattr, machine_mod, 'sleep', machine_mod.sleep)
+        waits = []
+        machine_mod.sleep = waits.append
+        for errs, tries, raises in (([errno.EIO, errno.EIO], 3, False),
+                                    ([errno.ENOENT], 1, False),
+                                    ([errno.EIO] * 5, 5, True)):
+            calls = []
+
+            def off(errs=errs, calls=calls):
+                calls.append(1)
+                if len(calls) <= len(errs):
+                    raise OSError(errs[len(calls) - 1], 'head bus')
+            machine_mod.head_all_led_off = off
+            del waits[:]
+            if raises:
+                with self.assertRaises(OSError):
+                    self.m._head_emitters_off_at_start()
+            else:
+                self.m._head_emitters_off_at_start()
+            self.assertEqual(len(calls), tries, errs)
+            self.assertEqual(waits, [0.02] * (tries - 1), errs)
+
+    def test_a_header_capture_waits_for_the_failed_event_of_an_action_that_raised(self):
+        # The setup wizard leaves cloud mode once the file is there. A print
+        # that raised past its capture gets ':failed' from the action thread
+        # after motion() returns: the file comes with the cleanup after it.
+        self.m._q_msg_tx = queue.Queue()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, 'header.json')
+
+        def captured_then_failed(msg):
+            self.m._captured = (path, {'captured': '2026-01-01T00:00:00Z', 'job_id': 42,
+                                       'tag_count': 1, 'tags': {'STfr': 10000}, 'limits': {}})
+            raise RuntimeError('the park failed')
+        self.m._motion = captured_then_failed
+        with self.assertRaises(RuntimeError):
+            self.m.motion({'id': 42, 'action_type': 'print', 'motion_url': 'x'})
+        self.assertFalse(os.path.exists(path))
+        self.m._action_cleanup()
+        self.assertTrue(os.path.exists(path))
 
 
 class VerdictHoldTests(unittest.TestCase):
@@ -3593,10 +4047,10 @@ class VerdictWaitTests(unittest.TestCase):
         COOL.armed = True
         COOL._fire_ok = False
         COOL.name = 'WARMUP'
-        threading.Timer(0.3, lambda: (setattr(COOL, '_fire_ok', True), setattr(COOL, 'name', 'OK'))).start()
-        t0 = time.monotonic()
+        clock = MachineClock(self, self.m)
+        clock.at(0.3, lambda: (setattr(COOL, '_fire_ok', True), setattr(COOL, 'name', 'OK')))
         self.m._verdict_wait()
-        self.assertGreater(time.monotonic() - t0, 0.25)
+        self.assertGreaterEqual(clock.elapsed, 0.3)
         self.assertFalse(self.m._running_action_cancelled)
         # The latch is nobody's business during the hold: locked from
         # before the button, unlocked only once the run starts.
@@ -3607,9 +4061,9 @@ class VerdictWaitTests(unittest.TestCase):
 
     def test_a_clean_verdict_does_not_wait(self):
         COOL.armed = True
-        t0 = time.monotonic()
+        clock = MachineClock(self, self.m)
         self.m._verdict_wait()
-        self.assertLess(time.monotonic() - t0, 0.1)
+        self.assertEqual(clock.elapsed, 0)
 
     def test_an_unacknowledged_arm_does_not_start_the_run(self):
         """The verdict must answer this armed session, not the idle one
@@ -3621,9 +4075,9 @@ class VerdictWaitTests(unittest.TestCase):
         self.m._hold_max_s = lambda: 0.3
         COOL.armed = True
         COOL.ack = False
-        t0 = time.monotonic()
+        clock = MachineClock(self, self.m)
         self.m._verdict_wait()
-        self.assertGreater(time.monotonic() - t0, 0.25)
+        self.assertGreaterEqual(clock.elapsed, 0.3)
         self.assertTrue(self.m._running_action_cancelled)
         self.assertIn(('laser_latch', 1), CNC.writes)
         self.assertFalse(COOL.armed)
@@ -3634,10 +4088,10 @@ class VerdictWaitTests(unittest.TestCase):
         then, and not before."""
         COOL.armed = True
         COOL.ack = False
-        threading.Timer(0.3, lambda: setattr(COOL, 'ack', True)).start()
-        t0 = time.monotonic()
+        clock = MachineClock(self, self.m)
+        clock.at(0.3, lambda: setattr(COOL, 'ack', True))
         self.m._verdict_wait()
-        self.assertGreater(time.monotonic() - t0, 0.25)
+        self.assertGreaterEqual(clock.elapsed, 0.3)
         self.assertFalse(self.m._running_action_cancelled)
         self.assertNotIn(('laser_latch', 1), CNC.writes)
 
@@ -3702,9 +4156,9 @@ class VerdictWaitTests(unittest.TestCase):
         COOL._fire_ok = False
         COOL.armed = True
         COOL.name = 'ACK'
-        t0 = time.monotonic()
+        clock = MachineClock(self, self.m)
         self.m._verdict_wait()
-        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertEqual(clock.elapsed, 0)
         self.assertTrue(self.m._running_action_cancelled)
         self.assertIn(('laser_latch', 1), CNC.writes)
         self.assertFalse(COOL.armed)
@@ -3716,9 +4170,9 @@ class VerdictWaitTests(unittest.TestCase):
         COOL.armed = True
         COOL.name = 'OVERTEMP'
         COOL.ack_wait = True
-        t0 = time.monotonic()
+        clock = MachineClock(self, self.m)
         self.m._verdict_wait()
-        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertEqual(clock.elapsed, 0)
         self.assertTrue(self.m._running_action_cancelled)
         self.assertIn(('laser_latch', 1), CNC.writes)
         self.assertFalse(COOL.armed)

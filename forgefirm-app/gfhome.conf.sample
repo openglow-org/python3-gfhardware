@@ -27,9 +27,8 @@ status_file: /data/forgefirm/gf-latest.json
 # rsyslog files them under /data/log/forgefirm/<name>/ at the levels set
 # in the control panel (log_gfhome_* / log_gfcloud_* in
 # /data/forgefirm/forgefirm.conf, applied at reboot). Nothing to set here.
-# Optional debug captures (raw pulse files, the images sent to the
-# service) land in capture_dir (default /data/forgefirm/captures/<name>).
-save_puls: False
+# The optional debug capture of the images sent to the service lands in
+# capture_dir (default /data/forgefirm/captures/<name>).
 save_sent_images: False
 
 [MOTION]

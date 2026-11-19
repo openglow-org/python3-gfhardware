@@ -196,6 +196,55 @@ class FeederTest(unittest.TestCase):
         self.assertEqual(CNC.streaming_writes, [1, 0])
         feeder.stop()
 
+    def test_a_device_that_will_not_leave_live_feed_fails_the_feed(self):
+        # Its own end would read as a starved ring: the feed's error, and
+        # the job is not finished.
+        payload = POWERED + bytes(range(256)) * 40
+        feeder, ring = self._feeder(payload, capacity=4096, chunk=1024)
+        feeder.start()
+        self.assertTrue(feeder.wait_primed(timeout=5))
+        feeder.declare_live_feed()
+        CNC.fail_with = OSError(errno.EIO, 'EIO')
+        self.assertTrue(_wait(lambda: (ring.drain(4096) or feeder.error is not None)))
+        self.assertFalse(feeder.finished)
+        feeder.stop()
+
+    def test_a_ring_that_refuses_with_ebusy_is_offered_the_bytes_again(self):
+        # A backtrack refuses writes for its length: the feed waits it out.
+        payload = POWERED + bytes(range(256)) * 8
+        feeder, ring = self._feeder(payload, capacity=1 << 20)
+        write = ring.write
+        refused = []
+
+        def busy_once(chunk):
+            if not refused:
+                refused.append(1)
+                raise OSError(errno.EBUSY, 'busy')
+            write(chunk)
+        ring.write = busy_once
+        feeder.start()
+        self.assertTrue(_wait(lambda: feeder.finished))
+        feeder.stop()
+        self.assertIsNone(feeder.error)
+        self.assertEqual(bytes(ring.accepted), payload)
+
+    def test_a_feed_stopped_partway_is_not_finished(self):
+        # The stop lands just after the ring took a chunk, with more to come.
+        payload = POWERED + bytes(range(256)) * 40
+        held = {}
+
+        class StoppingRing(FakeRing):
+            def write(self, chunk):
+                FakeRing.write(self, chunk)
+                if len(self.accepted) >= 2048:
+                    held['feeder']._stop.set()
+        feeder = PulseFeeder(_Declaring(payload, len(payload)), StoppingRing(1 << 20),
+                             chunk=1024, retry_s=0.01)
+        held['feeder'] = feeder
+        feeder.start()
+        feeder.stop()
+        self.assertFalse(feeder.finished)
+
     # -- how long the job is ---------------------------------------------
     def test_a_job_that_will_not_say_how_long_it_is_reports_no_total(self):
         feeder = PulseFeeder(_Declaring(bytes(4096), None), FakeRing(1 << 20),

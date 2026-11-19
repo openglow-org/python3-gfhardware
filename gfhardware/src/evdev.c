@@ -29,51 +29,9 @@
 
 #define MAX_NAME_SIZE 256
 
-extern char*  EV_NAME[EV_CNT];
-extern int    EV_TYPE_MAX[EV_CNT];
-extern char** EV_TYPE_NAME[EV_CNT];
-extern char*  BUS_NAME[];
-
-
-int test_bit(const char* bitmask, int bit)
+static int test_bit(const char* bitmask, int bit)
 {
     return bitmask[bit/8] & (1 << (bit % 8));
-}
-
-
-// Read input event from a device and return a tuple that mimics input_event
-static PyObject * device_read(PyObject *self, PyObject *args)
-{
-    int fd;
-    struct input_event event;
-
-    // get device file descriptor (O_RDONLY|O_NONBLOCK)
-    if (!PyArg_ParseTuple(args, "i", &fd))
-        return NULL;
-
-    int n = read(fd, &event, sizeof(event));
-
-    if (n < 0) {
-        if (errno == EAGAIN) {
-            Py_INCREF(Py_None);
-            return Py_None;
-        }
-
-        PyErr_SetFromErrno(PyExc_IOError);
-        return NULL;
-    }
-
-    PyObject* sec  = PyLong_FromLong(event.input_event_sec);
-    PyObject* usec = PyLong_FromLong(event.input_event_usec);
-    PyObject* val  = PyLong_FromLong(event.value);
-    PyObject* py_input_event = NULL;
-
-    py_input_event = Py_BuildValue("OOhhO", sec, usec, event.type, event.code, val);
-    Py_DECREF(sec);
-    Py_DECREF(usec);
-    Py_DECREF(val);
-
-    return py_input_event;
 }
 
 
@@ -183,7 +141,6 @@ static PyObject * ioctl_EVIOCG_bits(PyObject *self, PyObject *args)
 static PyMethodDef MethodTable[] = {
     { "ioctl_EVIOCGRAB",      ioctl_EVIOCGRAB,      METH_VARARGS},
     { "ioctl_EVIOCG_bits",    ioctl_EVIOCG_bits,    METH_VARARGS, "get state of KEY|LED|SND|SW"},
-    { "device_read",          device_read,          METH_VARARGS, "read an input event from a device" },
     { "device_read_many",     device_read_many,     METH_VARARGS, "read all available input events from a device" },
 
     { NULL, NULL, 0, NULL}

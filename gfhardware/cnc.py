@@ -14,8 +14,9 @@ logger = logging.getLogger(LOGGER_NAME)
 
 
 class _CNC(object):
-    # Externally-held exclusive /dev/glowforge file object (the job-scoped
-    # deadman fd, see machine.py). The device is exclusive-open in the kernel,
+    # Externally-held exclusive /dev/glowforge file object (the job's pulse
+    # device: the broker's inherited fd, or standalone the one the job opens,
+    # see machine.py). The device is exclusive-open in the kernel,
     # so while a job holds it, every seek/write must route through that one
     # fd instead of opening the device again (which would fail -EBUSY).
     pulse_dev = None
@@ -32,10 +33,6 @@ class _CNC(object):
     @staticmethod
     def clear_pulse_and_byte():
         _CNC._dev_seek(1)
-
-    @staticmethod
-    def clear_position():
-        _CNC._dev_seek(2)
 
     @staticmethod
     def _command(cmd: str):
@@ -74,18 +71,10 @@ class _CNC(object):
     def faults(self) -> str:
         return read_file(SYSFS_GF_BASE + 'cnc/faults')
 
-    @property
-    def ignored_faults(self) -> str:
-        return read_file(SYSFS_GF_BASE + 'cnc/ignored_faults')
-
     @staticmethod
     def laser_latch(val):
         logger.info(val)
         write_attr(SYSFS_GF_BASE + 'cnc/laser_latch', val)
-
-    @property
-    def motor_lock(self) -> str:
-        return read_file(SYSFS_GF_BASE + 'cnc/motor_lock')
 
     @property
     def position(self) -> Position:
@@ -137,50 +126,6 @@ class _CNC(object):
     @staticmethod
     def run():
         _CNC._command('run')
-
-    @property
-    def sdma_context(self) -> SDMA:
-        line = read_file(SYSFS_GF_BASE + 'cnc/sdma_context').splitlines()
-        return SDMA(**{
-            'pc': line[0][3:7],
-            'rpc': line[0][12:16],
-            'spc': line[0][21:25],
-            'epc': line[0][30:34],
-            't': line[1][9:10],
-            'sf': line[1][14:15],
-            'df': line[1][19:20],
-            'lm': line[1][24:25],
-            'r0': line[2][4:12],
-            'r1': line[2][17:25],
-            'r2': line[2][30:38],
-            'r3': line[2][43:51],
-            'r4': line[2][56:64],
-            'r5': line[2][69:77],
-            'r6': line[3][4:12],
-            'r7': line[3][17:25],
-            'mda': line[3][30:38],
-            'msa': line[3][43:51],
-            'ms': line[3][56:64],
-            'md': line[3][69:77],
-            'pda': line[4][4:12],
-            'psa': line[4][17:25],
-            'ps': line[4][30:38],
-            'pd': line[4][43:51],
-            'ca': line[4][56:64],
-            'cs': line[4][69:77],
-            'dda': line[5][4:12],
-            'dsa': line[5][17:25],
-            'ds': line[5][30:38],
-            'dd': line[5][43:51],
-            'sc0': line[5][56:64],
-            'sc1': line[5][69:77],
-            'sc2': line[6][4:12],
-            'sc3': line[6][17:25],
-            'sc4': line[6][30:38],
-            'sc5': line[6][43:51],
-            'sc6': line[6][56:64],
-            'sc7': line[6][69:77],
-        })
 
     @staticmethod
     def set_ignored_faults(val: Union[str, int]):
@@ -303,34 +248,13 @@ class _CNC(object):
         logger.info(val)
         write_attr(SYSFS_GF_BASE + 'cnc/streaming', int(val))
 
-    @property
-    def underruns(self) -> int:
-        """Streaming underruns since the module was loaded."""
-        return int(read_file(SYSFS_GF_BASE + 'cnc/underruns'))
-
     @staticmethod
     def stop():
         _CNC._command('stop')
 
     @property
-    def x_current(self) -> int:
-        return int(read_file(SYSFS_GF_BASE + 'pic/x_step_current'))
-
-    @property
-    def y_current(self) -> int:
-        return int(read_file(SYSFS_GF_BASE + 'pic/y_step_current'))
-
-    @property
-    def x_decay(self) -> int:
-        return int(read_file(SYSFS_GF_BASE + 'cnc/x_decay'))
-
-    @property
     def x_mode(self) -> int:
         return int(read_file(SYSFS_GF_BASE + 'cnc/x_mode'))
-
-    @property
-    def y_decay(self) -> int:
-        return int(read_file(SYSFS_GF_BASE + 'cnc/y_decay'))
 
     @property
     def y_mode(self) -> int:

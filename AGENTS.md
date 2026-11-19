@@ -17,8 +17,11 @@ The site page is
 
 ### Build and test
 
+Each module runs in its own interpreter, as CI runs them, with a
+`Glowforge-Utilities` checkout beside this repository:
+
 ```sh
-python3 -m pytest tests/
+(set -e; for t in tests/test_*.py; do python3 -m unittest -v "tests.$(basename "$t" .py)"; done)
 ```
 
 ### Rules specific to this repository
@@ -28,9 +31,13 @@ python3 -m pytest tests/
   libdc1394; the rest is MIT. The package declares
   `MIT AND LGPL-2.1-or-later`, ships both license texts, and states the
   rebuild and relink offer in its README. Do not blur that.
-- **The cameras capture only with the lid closed.** The direct-V4L2 fallback
-  in `cam.capture()` enforces the same rule the daemon does, and it fails
-  closed. There is no setting to disable it.
+- **The cameras capture only with the lid closed.** The cloud clients
+  capture only through forgectrl's snapshot, which enforces it; a snapshot
+  forgectrl does not deliver fails the action, with no other capture path.
+  The capture utility's direct V4L2 grab, `cam.capture()`, enforces the rule
+  itself: it reads the lid before it touches anything and again before and
+  after the frame, and it fails closed. A head capture reads the lid before
+  it lights the measuring laser. There is no setting to disable it.
 - **The client is a cooling-engine client, not a thermal writer.** It reports
   its job state and enforces the published verdict. It writes the run fan
   duties directly in exactly one case: the engine is provably gone while the

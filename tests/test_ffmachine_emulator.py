@@ -112,10 +112,22 @@ class EmulatorBuild(unittest.TestCase):
         self.assertIn('MCsn', values)
 
 
+def set_identity(test):
+    """The identity a settings report carries, as the machine's start sets
+    it; put back when ``test`` ends."""
+    for key, value in (('MACHINE.SERIAL', 123456), ('MACHINE.HEAD_ID', 1),
+                       ('MACHINE.HEAD_SERIAL', 1), ('MACHINE.HEAD_FIRMWARE', 1),
+                       ('FACTORY_FIRMWARE.APP_VERSION', '1'),
+                       ('FACTORY_FIRMWARE.FW_VERSION', '2.6.0-2228')):
+        test.addCleanup(set_cfg, key, get_cfg(key))
+        set_cfg(key, value)
+
+
 class NoHunt(unittest.TestCase):
     def setUp(self):
         for key in ('SETTINGS.SET', 'EMULATOR.ACTIVE', 'EMULATOR.BYPASS_HOMING'):
             set_cfg(key, None)
+        set_identity(self)
 
     def _report(self):
         q = Queue()
@@ -139,6 +151,57 @@ class OneStartMarkers(unittest.TestCase):
         self.assertEqual(found, {present: True, absent: False})
         self.assertFalse(os.path.exists(present))          # this start only
         self.assertEqual(gfcloud.take_markers((present, absent)), {present: False, absent: False})
+
+    def test_a_start_hunts_unless_the_no_hunt_marker_was_there(self):
+        # A start with no marker reports its values, so the service hunts,
+        # and never asks to skip the hunt; one under the marker sends the
+        # reconnect form.
+        import gfcloud
+        from unittest import mock
+        reports, inhibited = [], []
+        real_inhibit = ffmachine.inhibit_connect_hunt
+
+        def inhibit():
+            inhibited.append(True)
+            real_inhibit()
+
+        class Service:
+            def __init__(self, machine):
+                self.stop = False
+
+            def connect(self):
+                return True
+
+            def request_stop(self):
+                self.stop = True
+
+            def run(self):
+                q = Queue()
+                settings_mod.send_report(q, {'id': 1})
+                reports.append(json.loads(q.get_nowait())['settings'])
+
+        def start(marker):
+            markers = {k: False for k in gfcloud.MARKERS}
+            markers[gfcloud.NOHUNT_MARKER] = marker
+            for key in ('SETTINGS.SET', 'EMULATOR.ACTIVE', 'EMULATOR.BYPASS_HOMING'):
+                set_cfg(key, None)
+            with mock.patch.multiple(gfcloud, MARKERS=markers, GFUIService=Service,
+                                     load_config=lambda p: True), \
+                    mock.patch.multiple(ffmachine, setup_logging=lambda n: None,
+                                        apply_identity_overrides=lambda: None,
+                                        apply_user_agent=lambda: None,
+                                        build_machine=lambda: object(),
+                                        inhibit_connect_hunt=inhibit), \
+                    mock.patch.object(gfcloud.signal, 'signal'), \
+                    mock.patch.object(sys, 'argv', ['gfcloud']):
+                self.assertEqual(gfcloud.main(), 0)
+        set_identity(self)
+        self.addCleanup(set_cfg, 'SETTINGS.SET', None)
+        start(False)
+        self.assertTrue(reports[0].get('values'), reports[0])
+        self.assertEqual(inhibited, [])
+        start(True)
+        self.assertEqual(reports[1], {})
 
 
 if __name__ == '__main__':

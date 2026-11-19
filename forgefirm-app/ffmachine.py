@@ -110,12 +110,13 @@ def setup_logging(app: str) -> None:
 
 
 def setup_captures(app: str) -> None:
-    """After the app config is parsed: point the optional debug captures
-    (LOGGING.SAVE_PULS, LOGGING.SAVE_SENT_IMAGES) at LOGGING.CAPTURE_DIR,
-    default CAPTURE_ROOT/<app>, creating it only when a capture is on."""
+    """After the app config is parsed: point the optional debug capture of
+    the images sent to the service (LOGGING.SAVE_SENT_IMAGES) at
+    LOGGING.CAPTURE_DIR, default CAPTURE_ROOT/<app>, creating it only when
+    the capture is on."""
     d = get_cfg('LOGGING.CAPTURE_DIR') or '%s/%s' % (CAPTURE_ROOT, app)
     set_cfg('LOGGING.DIR', d)
-    if get_cfg('LOGGING.SAVE_PULS') or get_cfg('LOGGING.SAVE_SENT_IMAGES'):
+    if get_cfg('LOGGING.SAVE_SENT_IMAGES'):
         try:
             os.makedirs(d, mode=0o700, exist_ok=True)
         except OSError:
@@ -204,7 +205,6 @@ def build_emulator(image_dir: str, work_dir: str):
     os.makedirs(work_dir, exist_ok=True)
     set_cfg('EMULATOR.IMAGE_SRC_DIR', image_dir)
     set_cfg('EMULATOR.MOTION_DL_DIR', work_dir)
-    set_cfg('EMULATOR.FIRMWARE_DL_DIR', work_dir)
     set_cfg('EMULATOR.BYPASS_HOMING', False)
     set_cfg('EMULATOR.MATERIAL_THICKNESS', '.230')
     # A controller under forgectrl reports its job state to the cooling
@@ -280,20 +280,21 @@ def request_header_capture(path: str) -> None:
 def build_machine():
     """Build the hardware Machine with captures routed through forgectrl.
 
-    forgectrl owns the imx-media pipeline whenever it serves a stream
-    (LightBurn typically keeps one open), so direct V4L2 grabs fail busy.
-    Its snapshot endpoint delivers the same factory-configured
+    forgectrl owns the imx-media pipeline: it serves the streams and every
+    snapshot. Its snapshot endpoint delivers the factory-configured
     full-resolution JPEG, works during an active stream (mux borrow), and
     takes a per-shot lamp override - head captures request lamp=0 because
     added white light washes out the measure-laser dot the cloud's focus
-    analysis needs. Direct capture remains the fallback when the daemon is
-    unreachable.
+    analysis needs. There is no other capture path: a snapshot forgectrl
+    refuses or does not deliver (a busy queue, a frame it will not vouch
+    for, no answer) fails the action, which the action runner reports to
+    the service as failed, so a request the machine will not honor
+    resolves instead of hanging.
 
     The cameras only capture with the lid closed (a privacy rule, enforced
-    both in forgectrl and in gfhardware.cam). A refusal is distinguished from
-    a daemon failure and propagates instead of falling back: the action runner
-    reports it to the service as a failed action, so a request the machine
-    will not honor resolves instead of hanging.
+    in forgectrl). A head capture also reads the lid itself before it
+    lights the measuring laser, so a capture refused for a lid already open
+    never lights it.
     """
     import requests
     from gfhardware import Machine
@@ -310,22 +311,14 @@ def build_machine():
             if lamp is not None:
                 url += '&lamp=%d' % lamp
             rsp = requests.get(url, timeout=45)
-            # The privacy gate answers 409 with an explicit reason. That is a
-            # refusal, not a daemon failure: raise the same exception the
-            # direct path raises so the caller does not retry through a
-            # fallback that will refuse identically.
+            # The privacy gate answers 409 with an explicit reason: the
+            # capture refused for the lid, which the caller logs as such.
             if rsp.status_code == 409 and b'lid is open' in rsp.content:
                 raise LidOpen(rsp.content.decode('utf-8', 'replace').strip())
             rsp.raise_for_status()
             if not rsp.content.startswith(b'\xff\xd8'):
                 raise ValueError('forgectrl returned a non-JPEG body')
             return rsp.content
-
-        def _save_sent(self, img: bytes, msg: dict) -> None:
-            if get_cfg('LOGGING.SAVE_SENT_IMAGES'):
-                with open('%s/%s.jpeg' % (get_cfg('LOGGING.DIR'), msg['id']),
-                          'wb') as f:
-                    f.write(img)
 
         def _lid_image(self, msg: dict, settings: dict = None) -> None:
             lamp = self.lamp_level(settings)
@@ -335,30 +328,26 @@ def build_machine():
             except LidOpen as e:
                 logger.warning('lid image refused: %s', e)
                 raise
-            except Exception:
-                logger.exception('forgectrl snapshot failed; direct capture')
-                return super()._lid_image(msg, settings)
             logger.info('uploading Lid Image')
             img_upload(self._session, img, msg)
             self._save_sent(img, msg)
 
         def _head_image(self, msg: dict, settings: dict = None) -> None:
             logger.info('capturing Head Image via forgectrl')
-            if settings and settings.get('HCil') is not None:
-                set_head_led_from_pulse(settings['HCil'])
+            self._before_head_light()
             try:
+                if settings and settings.get('HCil') is not None:
+                    set_head_led_from_pulse(settings['HCil'])
+                # A shutdown or a cancel that came while it was lit: the
+                # finally puts it out, and no snapshot is taken.
+                self._refuse_if_stopping()
                 img = self._snapshot('head', lamp=0)
             except LidOpen as e:
-                # The measure laser may have just been armed from HCil.
-                head_all_led_off()
                 logger.warning('head image refused: %s', e)
                 raise
-            except Exception:
-                logger.exception('forgectrl snapshot failed; direct capture')
-                return super()._head_image(msg, settings)
-            head_all_led_off()
-            logger.info('uploading Head Image')
-            img_upload(self._session, img, msg)
-            self._save_sent(img, msg)
+            finally:
+                # Every way out: the measure laser may have been lit from HCil.
+                head_all_led_off()
+            self._upload_head_image(img, msg)
 
     return ForgectrlMachine()

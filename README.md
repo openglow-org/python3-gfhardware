@@ -8,10 +8,22 @@ of the `gfhardware` Python package; the ForgeFIRM image recipes install them
 directly from this directory. Cloud mode is documented on the documentation
 site: https://docs.forgefirm.org/technical/forgefirm/cloud-mode/
 
+## Install
+
+From a git checkout only: the `gfutilities` release on PyPI lags the
+library this code imports, so `pip install gfhardware` does not give a
+working pair. `setup.py` requires `gfutilities`, which pip takes from PyPI
+unless a `Glowforge-Utilities` checkout is installed first
+(`pip install -e ../Glowforge-Utilities`). The ForgeFIRM image builds both
+from their git pins.
+
 ## Test
 
+Each module runs in its own interpreter, as CI runs them, with a
+`Glowforge-Utilities` checkout beside this repository:
+
 ```sh
-python3 -m pytest tests/
+(set -e; for t in tests/test_*.py; do python3 -m unittest -v "tests.$(basename "$t" .py)"; done)
 ```
 
 ## Contributing
