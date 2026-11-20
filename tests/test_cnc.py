@@ -9,7 +9,7 @@ Host tests for the kernel wrapper, the lens axis and the client's two
 emergency thermal writes, run for real against a temporary directory that
 stands in for the module's sysfs tree (the run-loop suite fakes them all):
 
-  - an unreadable or unknown kernel state reads as FAULT
+  - an unreadable or unknown kernel state reads as UNKNOWN, never as a fault
   - streaming reads live only on a 1
   - the position counters are signed, and a backtrack keeps its sign
   - under the broker the reset leaves the rail alone
@@ -69,10 +69,11 @@ class SysfsCase(unittest.TestCase):
 
 class KernelWrapperTests(SysfsCase):
 
-    def test_a_state_that_is_not_known_is_a_fault(self):
-        self.assertIs(cnc.state, MachineState.FAULT)               # no file
+    def test_a_state_that_cannot_be_read_or_is_not_known_is_its_own_state(self):
+        # Never a fault, which a caller takes for a kernel that has stopped.
+        self.assertIs(cnc.state, MachineState.UNKNOWN)             # no file
         self.put('cnc/state', 'warming')
-        self.assertIs(cnc.state, MachineState.FAULT)
+        self.assertIs(cnc.state, MachineState.UNKNOWN)
         for word, state in (('disabled', MachineState.DISABLED), ('idle', MachineState.IDLE),
                             ('running', MachineState.RUNNING), ('fault', MachineState.FAULT),
                             ('underrun', MachineState.UNDERRUN)):
@@ -91,6 +92,14 @@ class KernelWrapperTests(SysfsCase):
         self.put('cnc/position', struct.pack('<iiiII', -5, -7, -2, 10, 20))
         pos = cnc.position
         self.assertEqual((pos.x.steps, pos.y.steps, pos.z.steps), (-5, -7, -2))
+
+    def test_the_latch_is_written_before_its_log_line(self):
+        # A log line that raises (a signal handler's, inside a write the
+        # main thread was making) still leaves the lock written.
+        with mock.patch.object(cnc_mod.logger, 'info', side_effect=RuntimeError('the log')):
+            with self.assertRaises(RuntimeError):
+                cnc.laser_latch(1)
+        self.assertEqual(self.got('cnc/laser_latch'), '1')
 
     def test_a_backtrack_keeps_its_sign(self):
         cnc.resume(-5)

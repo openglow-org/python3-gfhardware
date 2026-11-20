@@ -122,6 +122,43 @@ def load_config(path: str) -> bool:
     return True
 
 
+_in_handler = False         # the handler is running, on the main thread
+
+
+def stop_from_signal(machine, service) -> None:
+    """SIGTERM's and SIGINT's handler. The machine first, from the handler
+    itself and before anything else it does: the kernel stopped, the latch
+    locked, the running action canceled and told the process is going
+    down, so the action thread reads the shutdown at its next check,
+    before the service loop (up to half a second behind, or inside a
+    dispatch) gets to the machine's own shutdown. A park or a cool-down it
+    would have started in that gap never starts. Then the service loop is
+    told to stop, whatever the machine's stop did, and only then is the
+    request logged. forgectrl sends SIGTERM twice back to back (the group,
+    then the process): a second entry inside the first returns at once,
+    and the first one finishes the stop. The emulator has no hardware and
+    no such stop."""
+    global _in_handler
+    if _in_handler:
+        return
+    _in_handler = True
+    try:
+        try:
+            stop_now = getattr(machine, 'stop_now', None)
+            if stop_now is not None:
+                stop_now(shutting_down=True)
+        finally:
+            service.request_stop()
+        logger.info('shutdown requested')
+    except Exception:
+        try:
+            logger.exception('the stop signal\'s handler raised')
+        except Exception:
+            pass
+    finally:
+        _in_handler = False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description='ForgeFIRM full Glowforge cloud controller')
     ap.add_argument('-c', '--config', default=CONF, help='config file (default %s)' % CONF)
@@ -183,8 +220,7 @@ def main() -> int:
         service = GFUIService(machine)
 
     def _shutdown(*_):
-        logger.info('shutdown requested')
-        service.request_stop()
+        stop_from_signal(machine, service)
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)

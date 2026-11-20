@@ -221,14 +221,23 @@ class PulseFeeder:
         """
         self._set_streaming(True)
 
+    @property
+    def alive(self) -> bool:
+        """True while the feeder's thread runs: one a stop's join did not
+        outlast is still alive, and a write of its can still land."""
+        return self._thread is not None and self._thread.is_alive()
+
     def stop(self, timeout: float = 5.0) -> None:
-        """Stop feeding and leave the device out of live-feed mode."""
+        """Stop feeding and leave the device out of live-feed mode. A
+        thread that outlives the join is kept (alive), so a later stop
+        joins it again."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout)
             if self._thread.is_alive():
                 logger.error('pulse feeder did not stop')
-            self._thread = None
+            else:
+                self._thread = None
         if self._streaming:
             # An abandoned job must not leave the next one being read as a
             # live feed, where its ordinary end-of-data would be an underrun.

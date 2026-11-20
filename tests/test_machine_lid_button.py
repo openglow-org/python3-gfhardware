@@ -147,8 +147,14 @@ def backward_end(steps, start, asked, step_freq, ramp_rate):
 class FakeCNC:
     """Kernel wrapper stand-in. state plays: run() -> RUNNING for
     `run_reads` state reads, then IDLE (the program's end); stop() ->
-    IDLE at once; resume(-n) -> RUNNING for `backtrack_reads` reads then
-    IDLE; resume(+n) -> RUNNING again for the remainder.
+    IDLE at once, or after `stop_reads` more reads of RUNNING when a case
+    sets them (the stop's ramp), short of the program either way;
+    resume(-n) -> RUNNING for `backtrack_reads` reads then
+    IDLE; resume(+n) -> RUNNING again for the remainder. As the kernel
+    does, run() is refused in a fault and in an underrun, and stop() in a
+    fault (EPERM). outside_stop() is a stop another writer made (the
+    cooling engine, the supervisor): the same ramp, and no write of this
+    client's.
 
     It also models the hardware's own button latch (hw_latch: 1 set, fire
     blocked; 0 cleared), as measured on the bench reference: a lock sets
@@ -164,6 +170,10 @@ class FakeCNC:
         self._reads_left = 0
         self.run_reads = 10 ** 9
         self.backtrack_reads = 3
+        # State reads a stop's ramp still answers RUNNING (0: idle at once),
+        # and whether the run now playing is such a ramp.
+        self.stop_reads = 0
+        self._ramping = False
         self._backward = False
         self.processed = 100
         self.total = 1000
@@ -223,24 +233,40 @@ class FakeCNC:
         self._step_freq = int(v)
     def set_motor_lock(self, v): self.writes.append(('motor_lock', str(v)))
     def set_x_decay(self, v): pass
-    def set_x_current(self, v): pass
+    def set_x_current(self, v): self.writes.append(('x_current', v))
     def set_x_mode(self, v): pass
     def set_y_decay(self, v): pass
-    def set_y_current(self, v): pass
+    def set_y_current(self, v): self.writes.append(('y_current', v))
     def set_y_mode(self, v): pass
 
     # -- job path
     def run(self):
+        if self._state in (MachineState.FAULT, MachineState.UNDERRUN):
+            raise PermissionError(errno.EPERM, 'EPERM')
         self.writes.append(('run', 1))
         self.starts.append(('run', self.hw_latch, self.latch))
         self._state = MachineState.RUNNING
         self._backward = False
+        self._ramping = False
         self._reads_left = self.run_reads
 
     def stop(self):
         if self.stop_error is not None:
             raise self.stop_error
+        if self._state is MachineState.FAULT:
+            raise PermissionError(errno.EPERM, 'EPERM')
         self.writes.append(('stop', 1))
+        self.outside_stop()
+
+    def outside_stop(self):
+        """The kernel stopped: idle at once, or after stop_reads more
+        reads of RUNNING, and short of the program. A stop under a ramp
+        already playing changes nothing."""
+        if self._state is MachineState.RUNNING and self.stop_reads:
+            if not self._ramping:
+                self._ramping = True
+                self._reads_left = self.stop_reads
+            return
         self._state = MachineState.IDLE
         self._walked()
 
@@ -269,6 +295,7 @@ class FakeCNC:
             self._walking = (self.processed, end)
             self.backtrack_budget = max(0, self.backtrack_budget - (self.processed - end))
         self._state = MachineState.RUNNING
+        self._ramping = False
         self._backward = steps < 0
         self._reads_left = self.backtrack_reads if steps < 0 else self.run_reads
 
@@ -331,12 +358,14 @@ class FakeCNC:
             self._reads_left -= 1
             if self._reads_left <= 0:
                 self._state = MachineState.IDLE
-                # A backward run ends where its deceleration did; only a
-                # forward one can have played the program out.
+                # A backward run ends where its deceleration did, and a
+                # stop's ramp ends short; only a forward run left to
+                # itself can have played the program out.
                 if self._backward:
                     self._walked()
-                else:
+                elif not self._ramping:
                     self.processed = self.total
+                self._ramping = False
         return self._state
 
     @property
@@ -373,6 +402,11 @@ class FakeFeeder:
         self.finished = finished
         self.error = None
         self.stopped = False
+        # The stop's join bound, whether the step accounting was waited
+        # for, and a thread that outlives the join.
+        self.stop_timeout = None
+        self.settled = False
+        self.alive = False
         # Bytes per write: none here, so a stall is FEED_STALL_S at any tick.
         self.chunk = 0
 
@@ -388,6 +422,7 @@ class FakeFeeder:
 
     def stop(self, timeout=5.0):
         self.stopped = True
+        self.stop_timeout = timeout
 
 
 class FakeSwitches:
@@ -708,7 +743,8 @@ def on_backward(acts):
     """Make the fake kernel's backward runs go wrong, by their order: acts
     maps 1 (the first run) or 2 (the extra run) to 'refuse' (EPERM, no run),
     'blind' (the counter unreadable from the run on), 'see' (readable again)
-    or 'fault' (the engine faults during the run)."""
+    'fault' (the engine faults during the run) or 'underrun' (the run meets
+    the dead stop under a live feed)."""
     resume, count = CNC.resume, [0]
 
     def wrapped(steps):
@@ -724,6 +760,8 @@ def on_backward(acts):
             CNC.position_error = None
         elif act == 'fault':
             CNC.fault_after = 1
+        elif act == 'underrun':
+            CNC.underrun_after = 1
     CNC.resume = wrapped
 
 
@@ -765,6 +803,16 @@ def gfhome_module():
         sys.path.insert(0, app)
     import gfhome
     return gfhome
+
+
+def gfcloud_module():
+    """The cloud client, whose stop-signal handler a case runs on this
+    machine; imported on first use."""
+    app = os.path.join(ROOT, 'forgefirm-app')
+    if app not in sys.path:
+        sys.path.insert(0, app)
+    import gfcloud
+    return gfcloud
 
 
 def real_sensors(case, pic):
@@ -981,6 +1029,18 @@ class RunLoopTests(unittest.TestCase):
         self.assertTrue(aborted)
         self.assertIn(('stop', 1), CNC.writes)
 
+    def test_a_run_stops_on_the_shutdown_alone(self):
+        # An action the service accepted after the stop signal's handler ran
+        # starts with its cancel reset: its run stops on the process going
+        # down all the same, as a park does, and ends canceled.
+        clock = MachineClock(self, self.m)
+        CNC.run_reads = 50                         # a run of about 5 s
+        clock.at(0.25, lambda: setattr(self.m, '_shutting_down', True))
+        self.assertTrue(self.m._run_loop())
+        self.assertIn(('stop', 1), CNC.writes)
+        self.assertTrue(self.m._running_action_cancelled)
+        self.assertLess(clock.elapsed, 1.0)
+
     # -- a live feed that falls behind ---------------------------------
 
     def test_underrun_mid_run_stops_and_cancels(self):
@@ -995,6 +1055,11 @@ class RunLoopTests(unittest.TestCase):
         # The stop is also the acknowledgement the kernel requires before it
         # will accept another run.
         self.assertIn(('stop', 1), CNC.writes)
+        # And nothing parks on counters that skipped steps.
+        CNC.xy_steps = (500, 300)
+        self.m._return_home(None)
+        self.assertNotIn(('clear_pulse', 1), CNC.writes)
+        self.assertEqual(CNC.writes.count(('run', 1)), 1)          # the job only
 
     def test_underrun_while_paused_is_not_missed(self):
         # The job is paused (stopped, retraced, held idle) when the kernel
@@ -1009,6 +1074,41 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(job_events(), ['print:paused'])
         self.assertEqual(CNC.writes.count(('stop', 1)), 2)   # the pause, then the acknowledgement
         self.assertFalse([w for w in CNC.writes if w[0] == 'resume' and w[1] > 0])
+
+    def test_an_underrun_the_retrace_meets_is_acknowledged_and_ends_the_job(self):
+        # The pause's backward run meets the dead stop under a live feed: the
+        # kernel is left in an underrun, which only a stop acknowledges and
+        # which refuses every run until then. The job ends canceled with the
+        # kernel idle again, and nothing parks on counters that skipped.
+        self.addCleanup(lambda: vars(CNC).pop('resume', None))
+        clock = MachineClock(self, self.m)
+        on_backward({1: 'underrun'})
+        CNC.xy_steps = (500, 300)
+        CNC.run_reads = 50                         # any run ends by itself
+        clock.press(0.05)                          # pause
+        self.assertTrue(self.m._run_loop(pausable=True))
+        self.assertTrue(self.m._running_action_cancelled)
+        self.assertIs(CNC.state, MachineState.IDLE)
+        self.assertEqual(CNC.writes.count(('stop', 1)), 2)   # the pause, then the acknowledgment
+        self.m._return_home(None)
+        self.assertNotIn(('clear_pulse', 1), CNC.writes)
+
+    def test_a_stop_the_kernel_does_not_end_in_time_is_written_again_and_nothing_parks(self):
+        # The stop's ramp never ends: the wait for idle times out with the
+        # kernel still running. The loop does not leave it at that: the stop
+        # is written again, the job is an abort, and no park is asked of a
+        # kernel that did not obey the stop.
+        clock = MachineClock(self, self.m, horizon=60.0)
+        CNC.stop_reads = 10 ** 9
+        CNC.xy_steps = (500, 300)
+        clock.at(0.05, lambda: setattr(self.m, '_running_action_cancelled', True))
+        self.assertTrue(self.m._run_loop())
+        self.assertEqual(CNC.writes.count(('stop', 1)), 2)
+        # Each stop was waited for: 10 s for the first, 10 s for the second.
+        self.assertGreaterEqual(clock.elapsed, 20.0)
+        self.m._return_home(None)
+        self.assertNotIn(('clear_pulse', 1), CNC.writes)
+        self.assertEqual(CNC.writes.count(('run', 1)), 1)          # the job only
 
     def test_feed_failure_mid_run_stops_the_job(self):
         # The feeder cannot get the rest of the job into the ring: what is
@@ -1762,6 +1862,68 @@ class ReturnHomeTests(unittest.TestCase):
         self.assertEqual(self.parks, [])
         self.assertEqual(job_events(), [])
 
+    def test_a_kernel_that_is_not_idle_parks_nothing(self):
+        # A fault refuses the park's run, and an underrun nothing
+        # acknowledged refuses it too: the park ends there with no success,
+        # no clear and no run, and the underrun gets the stop that
+        # acknowledges it. So does every other state but idle: a kernel
+        # still running, a disabled one, and one whose state cannot be read
+        # each get the stop and no park.
+        for state, acknowledged in ((MachineState.FAULT, False), (MachineState.UNDERRUN, True),
+                                    (MachineState.RUNNING, True), (MachineState.DISABLED, True),
+                                    (MachineState.UNKNOWN, True)):
+            with self.subTest(state=state.name):
+                self.setUp()
+                MachineClock(self, self.m)          # a park that started would end at the horizon
+                CNC.xy_steps = (500, 300)
+                CNC._state = state
+                CNC._reads_left = 10 ** 9           # a running kernel stays running
+                self.m._return_home(None)
+                self.assertNotIn(('clear_pulse', 1), CNC.writes)
+                self.assertNotIn(('run', 1), CNC.writes)
+                self.assertEqual(self.parks, [])
+                self.assertEqual(job_events(), [])
+                self.assertEqual(('stop', 1) in CNC.writes, acknowledged)
+
+    def test_a_shutdown_that_lands_while_the_park_is_written_starts_no_run(self):
+        # The stop signal's handler lands while the park's program is being
+        # written: its stop finds the kernel idle. The run that would follow
+        # is never asked for, and no success is reported.
+        CNC.xy_steps = (500, 300)
+
+        def build(x, y, dev):
+            self.parks.append((x, y))
+            self.m.stop_now(shutting_down=True)
+        machine_mod.generate_linear_puls = build
+        self.m._return_home(None)
+        self.assertEqual(self.parks, [(-500, -300)])
+        self.assertNotIn(('run', 1), CNC.writes)
+        self.assertEqual(job_events(), [])
+        # The handler's stop, and the park's own where it ends.
+        self.assertEqual(CNC.writes.count(('stop', 1)), 2)
+
+    def test_a_shutdown_mid_park_stops_the_park(self):
+        # A park ignores the cancel and the lid, never the process going
+        # down: it is stopped, and reports no success.
+        CNC.xy_steps = (500, 300)
+        clock = MachineClock(self, self.m)
+        clock.at(0.25, lambda: setattr(self.m, '_shutting_down', True))
+        self.m._return_home(None)
+        self.assertIn(('stop', 1), CNC.writes)
+        self.assertEqual(job_events(), [])
+
+    def test_a_park_stopped_from_outside_reports_no_success(self):
+        # The cooling engine or the supervisor stops the kernel mid-park:
+        # idle, short of the park's program. No success; the print's own
+        # outcome stands.
+        CNC.xy_steps = (500, 300)
+        clock = MachineClock(self, self.m)
+        clock.at(0.25, CNC.outside_stop)
+        self.m._return_home(None)
+        self.assertEqual(CNC.writes.count(('run', 1)), 1)
+        self.assertEqual(job_events(), [])
+        self.assertFalse(self.m._running_action_cancelled)
+
 
 class FeedWatchdogTests(unittest.TestCase):
     """A live feed that wedges must not be left to play the ring dry: the
@@ -1983,6 +2145,16 @@ class JobLifecycleTests(unittest.TestCase):
         self.assertAlmostEqual(sum(self.slept),
                                machine_mod.WARM_UP_DEFAULT_S + machine_mod.COOL_DOWN_DEFAULT_S)
         self.assertTrue(all(s <= machine_mod.DWELL_SLICE_S + 1e-9 for s in self.slept))
+
+    def test_a_shutdown_ends_the_cool_down_at_its_next_slice(self):
+        def sleep(s):
+            self.slept.append(s)
+            if len(self.slept) == 3:
+                self.m._shutting_down = True
+        machine_mod.sleep = sleep
+        waited = self.m._dwell('cool_down')
+        self.assertEqual(len(self.slept), 3)
+        self.assertLess(waited, 1.0)
 
     def test_a_configured_period_wins_and_nonsense_falls_back(self):
         # A configured period wins; the zero the old sample shipped still
@@ -2315,6 +2487,10 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(frame['settings']['values'],
                          {'CAid': 42, 'CCbp': 994, 'CCst': 1, 'CCxp': 7,
                           'CCyp': 9})
+        # A state that cannot be read goes out as a fault (3), never as idle (0).
+        CNC._state = MachineState.UNKNOWN
+        self.progress(33291208).send(force=True)
+        self.assertEqual(self.frames()[0]['settings']['values']['CCst'], 3)
 
     def test_a_job_of_unknown_length_reports_position_without_a_total(self):
         # Better an honest position than a bar divided by a guess.
@@ -2433,6 +2609,7 @@ class FeederExitTests(unittest.TestCase):
                 self.finished = True
 
         def settle(self, timeout=60.0):
+            self.settled = True
             return True
 
         def stop(self, timeout=5.0):
@@ -3172,6 +3349,160 @@ class FeederExitTests(unittest.TestCase):
             self.m._motion_locked(self._print(), None)
         self.assertTrue(self.feeder.stopped)
         self.assertIsNone(self.m._feeder)
+        # The exception came after the run configuration, so the idle one
+        # never ran: the cleanup rests X and Y at their hold currents (the
+        # factory's, as this header carries none), after its stop and lock.
+        self.assertFalse([c for c in CNC.writes if c[0] in ('x_current', 'y_current')])
+        at = len(CNC.writes)
+        self.m._action_cleanup()
+        w = CNC.writes[at:]
+        self.assertEqual([c for c in w if c[0] in ('x_current', 'y_current')],
+                         [('x_current', 33), ('y_current', 5)])
+        self.assertLess(w.index(('stop', 1)), w.index(('laser_latch', 1)))
+        self.assertLess(w.index(('laser_latch', 1)), w.index(('x_current', 33)))
+
+    def test_a_feeder_that_outlives_its_stop_is_kept_and_refuses_the_park(self):
+        # A feeder thread still alive after the stop's join could land one
+        # more chunk behind the park's clear: the client keeps hold of it,
+        # and the park does not run while it does.
+        CNC.xy_steps = (500, 300)
+        feeder = self.JobFeeder(finished=False)
+        feeder.alive = True
+        self.m._feeder = feeder
+        self.m._stop_feeder()
+        self.assertIs(self.m._feeder, feeder)
+        self.m._return_home(None)
+        self.assertNotIn(('clear_pulse', 1), CNC.writes)
+        self.assertNotIn(('run', 1), CNC.writes)
+        self.assertEqual(job_events(), [])
+
+    def test_a_print_the_engine_stopped_is_not_retraced_and_not_parked(self):
+        # The crash watch's fail tier mid-print: the engine's stop, then its
+        # verdict, with the stop's ramp still reading running on the pass
+        # that reads the verdict. The whole job body: nothing moves after
+        # the stop (no backward run, no park), and the print ends canceled.
+        # On machine time: the press at the arm, the warm-up (3 s), then the
+        # engine's stop a second into the run.
+        clock = MachineClock(self, self.m, horizon=120.0)
+        CNC.xy_steps = (500, 300)
+        CNC.stop_reads = 3
+        clock.press(0.05)
+
+        def engine_stop():
+            self.assertIn(('run', 1), CNC.writes, 'the stop was staged before the run')
+            CNC.outside_stop()
+            COOL.name = 'CRASH'
+            COOL._fire_ok = False
+        clock.at(4.0, engine_stop)
+        self.m._motion_locked(self._print(), None)
+        w = CNC.writes
+        self.assertIn('print:running', job_events())
+        self.assertFalse([c for c in w if c[0] == 'resume'], w)
+        self.assertEqual(w.count(('run', 1)), 1)                    # the job only
+        self.assertEqual(self.parks, [])
+        self.assertNotIn('print:return_to_home:succeeded', job_events())
+        self.assertTrue(self.m._running_action_cancelled)
+        self.assertEqual(CNC.latch, 1)
+
+    def test_the_stop_signal_ends_a_print_with_no_park_no_cool_down_and_short_waits(self):
+        # SIGTERM's handler in the cloud client, mid-print: the handler
+        # itself stops the kernel and locks the latch, and the action
+        # thread reads the shutdown from the handler's own write, before the
+        # service loop reaches the machine's shutdown. The print ends with
+        # no park and no cool-down, and waits for neither the step
+        # accounting nor, past its short bound, the feeder's thread. On
+        # machine time: the press at the arm, the warm-up, the signal a
+        # second into the run.
+        gfcloud = gfcloud_module()
+        clock = MachineClock(self, self.m, horizon=120.0)
+        self.long_job = False
+        CNC.xy_steps = (500, 300)
+        modes = []
+        self.addCleanup(setattr, COOL, 'set_mode', COOL.set_mode)
+        COOL.set_mode = modes.append
+
+        class Service:
+            stopped = False
+
+            def request_stop(self):
+                self.stopped = True
+        service = Service()
+        clock.press(0.05)
+        span = []
+
+        def signal_lands():
+            self.assertIn(('run', 1), CNC.writes, 'the signal was staged before the run')
+            at = len(CNC.writes)
+            gfcloud.stop_from_signal(self.m, service)
+            span.extend(CNC.writes[at:])
+        clock.at(4.0, signal_lands)
+        self.m._motion_locked(self._print(), None)
+        self.assertTrue(service.stopped)
+        self.assertEqual(span, [('stop', 1), ('laser_latch', 1)])   # the handler's own writes
+        self.assertEqual(self.parks, [])
+        self.assertEqual(CNC.writes.count(('run', 1)), 1)           # the job only
+        self.assertNotIn('cooldown', modes)
+        self.assertFalse(self.feeder.settled)
+        self.assertEqual(self.feeder.stop_timeout, machine_mod.SHUTDOWN_FEEDER_JOIN_S)
+
+    def test_the_stop_signals_handler_stops_the_service_loop_whatever_the_machines_stop_did(self):
+        # A stop_now() that raises still leaves the service loop told to
+        # stop, and the handler returns. forgectrl sends SIGTERM twice back
+        # to back: a second entry inside the first does nothing, and the
+        # first one finishes.
+        gfcloud = gfcloud_module()
+
+        class Service:
+            stops = 0
+
+            def request_stop(self):
+                self.stops += 1
+
+        class Raises:
+            def stop_now(self, shutting_down=False):
+                raise RuntimeError('the stop failed')
+        service = Service()
+        gfcloud.stop_from_signal(Raises(), service)
+        self.assertEqual(service.stops, 1)
+
+        # The log comes after the stop: a log line that raises leaves the
+        # machine stopped and the service loop told all the same.
+        class Stops:
+            calls = 0
+
+            def stop_now(self, shutting_down=False):
+                self.calls += 1
+        machine, service = Stops(), Service()
+        with mock.patch.object(gfcloud.logger, 'info', side_effect=RuntimeError('the log')):
+            gfcloud.stop_from_signal(machine, service)
+        self.assertEqual((machine.calls, service.stops), (1, 1))
+
+        class Reentered:
+            calls = 0
+
+            def stop_now(self, shutting_down=False):
+                self.calls += 1
+                gfcloud.stop_from_signal(self, service)    # the second SIGTERM, inside the first
+        machine, service = Reentered(), Service()
+        gfcloud.stop_from_signal(machine, service)
+        self.assertEqual((machine.calls, service.stops), (1, 1))
+        gfcloud.stop_from_signal(machine, service)          # a later signal is a new entry
+        self.assertEqual((machine.calls, service.stops), (2, 2))
+
+    def test_a_job_does_not_start_over_a_feeder_the_last_job_left_alive(self):
+        # A feeder thread that outlived its stop is stopped again at the
+        # next job's start, and while it still lives that job does not
+        # start: nothing is cleared, downloaded or fed.
+        MachineClock(self, self.m, horizon=10.0)    # a job that started would wait for the button
+        feeder = self.JobFeeder(finished=False)
+        feeder.alive = True
+        self.m._feeder = feeder
+        self.m._motion_locked(self._print(), None)
+        self.assertTrue(self.m._running_action_cancelled)
+        self.assertIs(self.m._feeder, feeder)
+        self.assertEqual(self.downloads, [])
+        self.assertNotIn(('clear_all', 1), CNC.writes)
+        self.assertEqual(CNC.writes.count(('feeder_stop', 1)), 1)
 
     def test_the_park_refuses_a_live_feeder(self):
         # Whatever leaves a feeder alive, the park stops it and does not
@@ -3209,11 +3540,17 @@ class FeederExitTests(unittest.TestCase):
         self.long_job = False
         CNC.xy_steps = (500, 300)
         CNC.run_reads = 3
+        # The last job in this process was stopped from outside: that mark
+        # is the last job's, and this one parks.
+        self.m._ended_outside = True
         SW.press(delay=0.05)
         self.m._motion_locked(self._print(), None)
         self.assertFalse(self.feeder.live)
         self._assert_feeder_stopped_before_the_park()
         self.assertIn('print:return_to_home:succeeded', job_events())
+        # The idle configuration ran: the cleanup has no run currents to rest.
+        self.m._action_cleanup()
+        self.assertFalse([c for c in CNC.writes if c[0] in ('x_current', 'y_current')])
 
 
 class KernelFaultTests(unittest.TestCase):
@@ -3269,6 +3606,51 @@ class KernelFaultTests(unittest.TestCase):
         # pulse path at its hold current
         self.assertIn(('motor_lock', '8'), CNC.writes)
         self.assertIn(('z_current', 1), CNC.writes)
+
+    def test_cleanup_rests_x_and_y_only_once_the_kernel_has_stopped(self):
+        # Run currents left by an action that raised, with the kernel still
+        # playing: the cleanup's stop ramps, and the hold currents (the
+        # header's, where it carries one) are written once the ramp has
+        # ended. A kernel still running past the cleanup's wait keeps its
+        # run currents: they never drop under motion. Nor under a kernel
+        # whose state cannot be read, which is not known to have stopped. A
+        # kernel in a fault has stopped, and its drivers are rested.
+        for ramp_reads, state, rested in ((3, None, MachineState.IDLE), (10 ** 9, None, None),
+                                          (0, MachineState.UNKNOWN, None),
+                                          (0, MachineState.FAULT, MachineState.FAULT)):
+            with self.subTest(ramp_reads=ramp_reads, state=state):
+                self.setUp()
+                seen = []
+                self.addCleanup(lambda: vars(CNC).pop('set_x_current', None))
+                CNC.set_x_current = lambda v: seen.append((v, CNC._state))
+                self.m = make_machine()     # the settings table takes the writer above
+                MachineClock(self, self.m)
+                self.m._run_currents = True
+                self.m._motion_stats = {'header_data': {'XShc': 40}}
+                CNC.run()
+                CNC.stop_reads = ramp_reads
+                if state is not None:
+                    CNC._state = state
+                    # The stand-in's stop would answer idle: this kernel's does not take.
+                    CNC.stop_error = OSError(errno.EIO, 'the stop did not take')
+                self.m._action_cleanup()
+                self.assertEqual(seen, [(40, rested)] if rested else [])
+                self.assertEqual(('y_current', 5) in CNC.writes, bool(rested))
+
+    def test_the_shutdown_waits_for_the_action_by_its_own_bound(self):
+        # forgectrl kills a controller 5 s after its SIGTERM: the shutdown
+        # joins the action's thread for its own, shorter bound.
+        class Action:
+            joined = None
+
+            def is_alive(self):
+                return True
+
+            def join(self, timeout=None):
+                self.joined = timeout
+        action = self.m._action_thread = Action()
+        self.m._shutdown()
+        self.assertEqual(action.joined, machine_mod.SHUTDOWN_ACTION_JOIN_S)
 
     def test_cleanup_puts_the_button_out_last(self):
         # An exception in the button wait or the run loop skips the lamp
@@ -3814,9 +4196,7 @@ class VerdictHoldTests(unittest.TestCase):
         for name, reason, fault in (
                 ('OVERTEMP', '', 'coolant_recoverable_alert'),
                 ('BUMP', '', 'head_accel_x_alert'),
-                ('CRASH', '', 'head_accel_x_alert'),
                 ('FLAME', '', 'lid_ir_1st_quartile_alert'),
-                ('FIRE', '', 'lid_ir_1st_quartile_alert'),
                 ('CRITICAL', '', 'interior_temp_alert'),
                 ('AIRFLOW', 'AIRFLOW: exhaust 11640 under', 'exhaust_fan_alert'),
                 ('AIRFLOW', 'AIRFLOW: intake_2 0 under', 'intake_2_fan_alert'),
@@ -3829,6 +4209,232 @@ class VerdictHoldTests(unittest.TestCase):
                 self.assertEqual(self._hold_events()[:4],
                                  ['fault:%s:set' % fault, 'print:paused',
                                   'fault:%s:reset' % fault, 'print:resumed'])
+
+    def test_an_engine_fail_tier_ends_the_print_with_no_pause_no_retrace_and_no_resume(self):
+        # FIRE and CRASH never offer a resume: the engine has stopped the
+        # kernel itself, and its stop's ramp still reads running on the pass
+        # that reads the verdict. The app hears the fault; the print is not
+        # paused, nothing is retraced, and it does not resume when the
+        # verdict later clears and the button is pressed.
+        for name, fault in (('CRASH', 'head_accel_x_alert'), ('FIRE', 'lid_ir_1st_quartile_alert')):
+            with self.subTest(name=name):
+                self.tearDown()
+                self.setUp()
+                clock = MachineClock(self, self.m)
+                CNC.stop_reads = 3
+
+                def engine_stop():
+                    CNC.outside_stop()
+                    COOL.name = name
+                    COOL._fire_ok = False
+                clock.at(0.05, engine_stop)
+                clock.at(0.40, self._release)
+                clock.press(0.60)
+                self.assertTrue(self._run())
+                self.assertEqual(self._hold_events(),
+                                 ['fault:%s:set' % fault, 'fault:%s:reset' % fault])
+                self.assertFalse([w for w in CNC.writes if w[0] == 'resume'])
+                self.assertTrue(self.m._running_action_cancelled)
+                # One stop of the client's own, with the latch locked ahead
+                # of it, and the loop waits out the ramp it met.
+                self.assertEqual(CNC.writes.count(('stop', 1)), 1)
+                self.assertLess(CNC.writes.index(('laser_latch', 1)), CNC.writes.index(('stop', 1)))
+
+    def test_an_engine_fail_tier_ends_a_print_that_is_paused_held_or_already_stopped(self):
+        # FIRE read with the print paused on the button, held on a pause
+        # tier, or with the engine's stop already ended (the kernel idle on
+        # the pass that reads the verdict): the print ends on that pass, the
+        # app hears the fault, nothing resumes and nothing parks. A paused
+        # print has no clock of its own, and a held one waits to its bound:
+        # neither sits on the fail tier.
+        for state in ('paused', 'held', 'idle'):
+            with self.subTest(state=state):
+                self.tearDown()
+                self.setUp()
+                clock = MachineClock(self, self.m)
+                CNC.xy_steps = (500, 300)
+                if state == 'paused':
+                    clock.press(0.05)
+                elif state == 'held':
+                    clock.at(0.05, lambda: (setattr(COOL, 'name', 'BUMP'),
+                                            setattr(COOL, '_fire_ok', False)))
+
+                def engine_stop():
+                    CNC.outside_stop()
+                    COOL.name = 'FIRE'
+                    COOL._fire_ok = False
+                clock.at(1.0, engine_stop)
+                self.assertTrue(self._run())
+                self.assertLess(clock.elapsed, 2.0)
+                self.assertIn('fault:lid_ir_1st_quartile_alert:set', self._hold_events())
+                self.assertNotIn('print:resumed', self._hold_events())
+                self.assertFalse([w for w in CNC.writes if w[0] == 'resume' and w[1] > 0])
+                self.assertEqual(CNC.latch, 1)
+                self.m._return_home(None)
+                self.assertNotIn(('clear_pulse', 1), CNC.writes)
+
+    def test_a_stop_inside_a_pauses_or_a_holds_own_ramp_is_followed_by_no_motion_and_no_unlock(self):
+        # A pause or a hold stops, waits for the ramp, retraces and unlocks
+        # in one piece, on one pass's reading of the flags and the verdict.
+        # A stop that lands inside that ramp (the stop signal's handler, the
+        # engine's CRASH under a button pause, the same under a pause-tier
+        # hold) is followed by no backward run, no resume and no unlock.
+        gfcloud = gfcloud_module()
+
+        class Service:
+            def request_stop(self):
+                pass
+        for name in ('the stop signal under a button pause', 'CRASH under a button pause',
+                     'CRASH under a hold'):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                clock = MachineClock(self, self.m)
+                CNC.stop_reads = 5                  # the pause's or the hold's own stop ramps
+                CNC.xy_steps = (500, 300)
+                if name == 'CRASH under a hold':
+                    clock.at(0.05, lambda: (setattr(COOL, 'name', 'BUMP'),
+                                            setattr(COOL, '_fire_ok', False)))
+                else:
+                    clock.press(0.05)
+                mark = []
+
+                def lands():
+                    self.assertTrue(CNC._ramping, 'the stop was staged outside the ramp')
+                    if name.startswith('the stop signal'):
+                        gfcloud.stop_from_signal(self.m, Service())
+                    else:
+                        CNC.outside_stop()
+                        CNC.engine_holds = True
+                        COOL.name = 'CRASH'
+                        COOL._fire_ok = False
+                    mark.append(len(CNC.writes))
+                clock.at(0.12 if name == 'CRASH under a hold' else 0.07, lands)
+                self.assertTrue(self._run())
+                after = CNC.writes[mark[0]:]
+                self.assertFalse([w for w in after if w[0] == 'resume'], after)
+                self.assertNotIn(('laser_latch', 0), after)
+                self.assertEqual(CNC.latch, 1)
+                self.assertTrue(self.m._running_action_cancelled)
+                if not name.startswith('the stop signal'):
+                    self.assertNotIn('print:paused', self._hold_events())
+                    # The app hears why the print ended: the look reports
+                    # the fault, and no later pass runs to report it.
+                    self.assertIn('fault:head_accel_x_alert:set', self._hold_events())
+                    self.m._return_home(None)       # stopped from outside: no park
+                    self.assertNotIn(('clear_pulse', 1), CNC.writes)
+
+    def test_a_stop_that_lands_before_the_run_start_starts_no_run(self):
+        # The last look before the run start: a stop that lands after the
+        # run's own checks and before the run is asked for (the stop
+        # signal's handler under a motion, the shutdown alone under a
+        # motion the service accepted after the handler ran, its cancel
+        # clear, the engine's CRASH under a print) starts no run, the
+        # latch ends locked, and the action ends canceled. A print's armed
+        # report is cleared there.
+        gfcloud = gfcloud_module()
+
+        class Service:
+            def request_stop(self):
+                pass
+        for name in ('the stop signal under a motion', 'the shutdown alone under a motion',
+                     'CRASH under a print'):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                MachineClock(self, self.m)
+                if name.endswith('under a motion'):
+                    keys = self.m._pause_ticks
+
+                    def stop_lands():
+                        if name.startswith('the stop signal'):
+                            gfcloud.stop_from_signal(self.m, Service())
+                        else:
+                            self.m._shutting_down = True
+                        return keys()
+                    self.m._pause_ticks = stop_lands
+                    aborted = self.m._run_loop(lit=False)
+                else:
+                    wake = self.m._run_wake
+                    clear = wake.clear
+
+                    def crash_lands():
+                        wake.clear = clear
+                        CNC.outside_stop()
+                        CNC.engine_holds = True
+                        COOL.name = 'CRASH'
+                        COOL._fire_ok = False
+                        clear()
+                    wake.clear = crash_lands
+                    aborted = self._run()
+                    self.assertIn('fault:head_accel_x_alert:set', self._hold_events())
+                    self.assertFalse(COOL.armed)
+                self.assertTrue(aborted)
+                self.assertNotIn(('run', 1), CNC.writes)
+                self.assertEqual(CNC.latch, 1)
+                self.assertTrue(self.m._running_action_cancelled)
+
+    def test_a_verdict_published_after_the_pass_read_it_stops_the_resume(self):
+        # A paused print; the engine's stop lands (the kernel is idle
+        # already), the operator presses to resume, and FIRE is published
+        # after the pass has read its verdict and before the resume is
+        # written: no resume, and no park after it.
+        clock = MachineClock(self, self.m)
+        CNC.xy_steps = (500, 300)
+        clock.press(0.05)                           # pause
+        clock.press(1.00)                           # resume
+        real = self.m._resume_retraced
+
+        def resume(lead):
+            CNC.engine_holds = True
+            COOL.name = 'FIRE'
+            COOL._fire_ok = False
+            return real(lead)
+        self.m._resume_retraced = resume
+        self.assertTrue(self._run())
+        self.assertFalse([w for w in CNC.writes if w[0] == 'resume' and w[1] > 0])
+        self.assertNotIn('print:resumed', self._hold_events())
+        self.m._return_home(None)
+        self.assertNotIn(('clear_pulse', 1), CNC.writes)
+
+    def test_a_cancel_during_the_first_backward_run_stops_the_second(self):
+        # A job whose resume window needs one more backward run: a cancel
+        # that lands while the first one plays is followed by no second.
+        self._job_that_retraces_twice()
+        clock = MachineClock(self, self.m)
+        clock.press(0.05)                           # pause
+        clock.at(0.06, lambda: setattr(self.m, '_running_action_cancelled', True))
+        self.assertTrue(self._run())
+        self.assertEqual(len([w for w in CNC.writes if w[0] == 'resume' and w[1] < 0]), 1)
+        self.assertNotIn(('laser_latch', 0), CNC.writes)
+
+    def test_a_cancel_between_a_holds_clearing_and_its_unlock_leaves_the_latch_locked(self):
+        # The three unlocks inside a run: a button pause's own, after its
+        # retrace; the re-arm of a hold whose verdict locked the latch; and
+        # the same for a print paused on the button. A cancel that lands
+        # after the pass read its flags is followed by no unlock.
+        for name, since in (('the pause', 0.0), ('held', 0.5), ('paused', 0.5)):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                clock = MachineClock(self, self.m)
+                if name != 'held':
+                    clock.press(0.05)
+                if name != 'the pause':
+                    clock.at(0.30, lambda: setattr(COOL, '_fire_ok', False))    # the latch locks
+                    clock.at(0.60, self._release)
+                real = self.m._unlock_in_run
+                seen = []
+
+                def unlock():
+                    if clock.elapsed >= since:
+                        seen.append(len(CNC.writes))
+                        self.m._running_action_cancelled = True     # lands after the pass's read
+                    return real()
+                self.m._unlock_in_run = unlock
+                self.assertTrue(self._run())
+                self.assertTrue(seen, 'the unlock was never reached')
+                self.assertNotIn(('laser_latch', 0), CNC.writes[seen[0]:])
 
     def test_a_hold_with_no_message_of_its_own_is_a_plain_pause(self):
         for name, reason in (('SENSOR', ''), ('COLD', ''), ('EXT', ''),
@@ -4426,6 +5032,11 @@ class VerdictHoldTests(unittest.TestCase):
             type(CNC).state = real_state
         self.assertTrue(aborted)
         self.assertTrue(self.m._running_action_cancelled)
+        # And no park follows a run that something else stopped.
+        CNC.xy_steps = (500, 300)
+        self.m._return_home(None)
+        self.assertNotIn(('clear_pulse', 1), CNC.writes)
+        self.assertEqual(CNC.writes.count(('run', 1)), 1)
 
     def test_a_motion_is_not_held_on_the_verdict(self):
         COOL.armed = False

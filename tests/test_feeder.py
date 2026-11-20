@@ -24,6 +24,7 @@ Run:  PYTHONPATH=.:../Glowforge-Utilities python3 -m unittest tests.test_feeder
 import errno
 import os
 import sys
+import threading
 import time
 import types
 import unittest
@@ -244,6 +245,27 @@ class FeederTest(unittest.TestCase):
         feeder.start()
         feeder.stop()
         self.assertFalse(feeder.finished)
+
+    def test_a_thread_that_outlives_its_stop_is_still_the_feeders(self):
+        # The device write blocks past the stop's join: the feeder says it
+        # is still alive, and keeps the thread for the next stop to join.
+        entered, release = threading.Event(), threading.Event()
+
+        class BlockingRing(FakeRing):
+            def write(self, chunk):
+                entered.set()
+                release.wait(5.0)
+                FakeRing.write(self, chunk)
+        payload = POWERED + bytes(range(256)) * 8
+        feeder = PulseFeeder(_Declaring(payload, len(payload)), BlockingRing(1 << 20),
+                             chunk=1024, retry_s=0.01)
+        feeder.start()
+        self.assertTrue(entered.wait(5.0))
+        feeder.stop(timeout=0.01)
+        self.assertTrue(feeder.alive)
+        release.set()
+        feeder.stop()
+        self.assertFalse(feeder.alive)
 
     # -- how long the job is ---------------------------------------------
     def test_a_job_that_will_not_say_how_long_it_is_reports_no_total(self):

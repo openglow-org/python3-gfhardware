@@ -74,6 +74,10 @@ class MachineState(Enum):
     DISABLED = "Disabled",
     FAULT = "Fault",
     UNDERRUN = "Underrun"
+    # The kernel's state could not be read, or is no state this client
+    # knows: not running as far as anything can tell, never safe to start,
+    # and never taken for a kernel that has stopped.
+    UNKNOWN = "Unknown"
 
 
 class Microstep(Enum):

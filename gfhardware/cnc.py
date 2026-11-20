@@ -81,8 +81,10 @@ class _CNC(object):
 
     @staticmethod
     def laser_latch(val):
-        logger.info(val)
+        # The write first, the log after: a lock is never held up, or
+        # skipped, by its own log line.
         write_attr(SYSFS_GF_BASE + 'cnc/laser_latch', val)
+        logger.info(val)
 
     @property
     def position(self) -> Position:
@@ -187,13 +189,14 @@ class _CNC(object):
     @property
     def state(self) -> MachineState:
         # The in-run safety poll lives on this property: an unknown or
-        # unreadable state degrades to FAULT (not running, not safe to
-        # start) instead of raising out of the poll and abandoning a
-        # running job.
+        # unreadable state reads UNKNOWN (not safe to start, and not a
+        # kernel known to have stopped: the run loop writes a stop before
+        # it leaves on it) instead of raising out of the poll and
+        # abandoning a running job.
         try:
             state = read_file(SYSFS_GF_BASE + 'cnc/state')
         except OSError:
-            return MachineState.FAULT
+            return MachineState.UNKNOWN
         if state == 'disabled':
             return MachineState.DISABLED
         elif state == 'idle':
@@ -206,7 +209,7 @@ class _CNC(object):
             return MachineState.UNDERRUN
         else:
             logger.error('invalid cnc state: %r' % (state,))
-            return MachineState.FAULT
+            return MachineState.UNKNOWN
 
     @property
     def free(self) -> int:

@@ -125,6 +125,21 @@ HOLD_FAULTS = {
 # An airflow hold's reason names the fan. intake_2 before the plain intake.
 AIRFLOW_FAULTS = (('exhaust', 'exhaust_fan_alert'), ('air_assist', 'air_assist_alert'),
                   ('intake_2', 'intake_2_fan_alert'), ('intake', 'intake_1_fan_alert'))
+# The fail tiers whose stop the cooling engine makes itself (cnc/stop, the
+# latch, the controller ended and started again). A run that reads one of
+# them ends there: a stop of its own, no retrace, no resume and no park.
+ENGINE_STOP_VERDICTS = ('FIRE', 'CRASH')
+
+# forgectrl kills a controller 5 s after its SIGTERM. A shutdown's waits
+# are bounded to end inside that: the running action's thread, the pulse
+# feeder's, and the wait for the kernel's stop ramp in the cleanup.
+SHUTDOWN_ACTION_JOIN_S = 3.0
+SHUTDOWN_FEEDER_JOIN_S = 1.0
+CLEANUP_IDLE_WAIT_S = 1.0
+# The X and Y hold currents the cleanup writes where the job's header gives
+# none: the values the factory holds at.
+X_HOLD_CURRENT = 33
+Y_HOLD_CURRENT = 5
 
 # The shared machine config: the same trivial "key = value" file the
 # GRBL controller and forgectrl read, so both controller modes honor
@@ -308,6 +323,9 @@ CCST_STATE = {
     MachineState.DISABLED: 2,
     MachineState.FAULT: 3,
     MachineState.UNDERRUN: 4,
+    # A state that cannot be read goes out as a fault: the wire has no
+    # number for it.
+    MachineState.UNKNOWN: 3,
 }
 
 
@@ -459,6 +477,15 @@ class Machine(BaseMachine):
         # Set once the process is going down: a running action is told to
         # stop, and the park that would follow its cancel is skipped.
         self._shutting_down: bool = False
+        # A run that ended on something this client's loop did not stop:
+        # an engine fail tier, a stop from outside that left the program
+        # short, an underrun, or a kernel that is not idle. No park follows
+        # it (_return_home); the service hunts for the head again.
+        self._ended_outside: bool = False
+        # The X and Y drivers are at a job's run currents: set with the run
+        # configuration, cleared by the idle one. The cleanup of an action
+        # that left it set writes the hold currents.
+        self._run_currents: bool = False
         self._sw_thread: SwitchMonitor = SwitchMonitor(SWITCH_DEVICE, self._switch_event)
         # Edge-to-run-loop signaling. The switch thread flags edges and
         # wakes the run loop; the run loop (the one owner of every cnc
@@ -1054,6 +1081,7 @@ class Machine(BaseMachine):
         self._safe_steps('cleanup', (
             ('stop motion', cnc.stop),
             ('lock the laser latch', self._latch_lock),
+            ('rest X and Y at their hold currents', self._rest_xy),
             ('lock the lens out of the pulse path', lambda: cnc.set_motor_lock('8')),
             ('rest the lens driver at its hold current', lambda: ZAxis.set_current(ZCur.LOW)),
             ('turn the head emitters off', head_all_led_off),
@@ -1066,6 +1094,32 @@ class Machine(BaseMachine):
             ('put the button out', self._lamp_off),
             ('write the header capture of an action that raised', self._write_pending_capture),
         ))
+
+    def _rest_xy(self) -> None:
+        """X and Y at their hold currents, for an action that ended with a
+        job's run currents still on the drivers (an exception past the run
+        configuration skips the idle one). Called from the cleanup, after
+        its stop and its latch lock, and after the stop's ramp: the
+        currents never drop under a kernel that still plays, or under one
+        whose state cannot be read. They are written with the kernel idle,
+        and in the states that are stops of their own (a fault, an
+        underrun, disabled). The values are the header's, or the factory's
+        hold values where it gives none. The kernel is not reset here: a
+        reset would take the rail down standalone and is refused while a
+        ramp plays."""
+        if not self._run_currents:
+            return
+        self._wait_kernel_idle(CLEANUP_IDLE_WAIT_S)
+        state = cnc.state
+        if state in (MachineState.RUNNING, MachineState.UNKNOWN):
+            logger.error('cleanup: the kernel %s; X and Y stay at the run currents',
+                         'still runs' if state is MachineState.RUNNING
+                         else 'cannot be read')
+            return
+        header = (self._motion_stats or {}).get('header_data') or {}
+        self._config_from_pulse('idle', {'XShc': header.get('XShc', X_HOLD_CURRENT),
+                                         'YShc': header.get('YShc', Y_HOLD_CURRENT)})
+        self._run_currents = False
 
     def _lamp_off(self) -> None:
         """The button dark, where the light on it is this client's: its
@@ -1163,13 +1217,20 @@ class Machine(BaseMachine):
             else:
                 logger.warning('a stepper fault was cleared at the start (faults: %s)', lines)
 
-    def stop_now(self) -> None:
+    def stop_now(self, shutting_down: bool = False) -> None:
         """The machine stopped at once, from a signal handler: the running
         action canceled, so a motion still loading never starts its run,
         the kernel stopped and the latch locked. It takes no lock: a handler
         runs on the main thread wherever that thread is, a lock it holds
         included. The run loop reads the cancel at its next pass (0.1 s at
-        the most). stop() follows on the caller's own path."""
+        the most). stop() follows on the caller's own path.
+
+        ``shutting_down`` is the process going down for good: the action
+        thread then starts no park and no cool-down, whichever of its
+        checks it reaches first, before the caller's stop() gets to the
+        machine's own shutdown."""
+        if shutting_down:
+            self._shutting_down = True
         self._running_action_cancelled = True
         self._safe_steps('stop now', (
             ('stop motion', cnc.stop),
@@ -1226,6 +1287,18 @@ class Machine(BaseMachine):
 
     def _motion_locked(self, msg: dict, pulse_dev, lid_gated: bool = True) -> None:
         """Body of a motion/print job; runs with the deadman fd held."""
+        self._ended_outside = False
+        if self._feeder is not None:
+            # A feeder the last job could not stop (its thread outlived the
+            # stop's join): stopped again here, and while its thread still
+            # lives no job starts. A write of its could land the last job's
+            # bytes in this job's ring.
+            self._stop_feeder()
+            if self._feeder is not None:
+                logger.error('the last job\'s pulse feeder is still running; '
+                             'the job does not start')
+                self._running_action_cancelled = True
+                return
         cnc.clear_all()
         # A job abandoned mid-feed could have left the device in live-feed
         # mode, where this job's ordinary end-of-data would read as a starved
@@ -1312,6 +1385,10 @@ class Machine(BaseMachine):
             self._return_home(pulse_dev)
             if capture:
                 logger.info('cool down skipped: the print was captured, not run')
+            elif self._shutting_down:
+                # The process is going down inside forgectrl's grace: the
+                # engine's own end of session purges the enclosure.
+                logger.info('cool down skipped: shutting down')
             else:
                 logger.info('start cool down')
                 cooling_svc.set_mode('cooldown')
@@ -1323,6 +1400,7 @@ class Machine(BaseMachine):
         cnc.set_motor_lock('8')
         ZAxis.set_current(ZCur.LOW)
         self._config_from_pulse('idle', self._motion_stats['header_data'])
+        self._run_currents = False
         cooling_svc.set_mode('idle')
         cooling_svc.clear_profile()
         cooling_svc.clear_limits()
@@ -1387,10 +1465,19 @@ class Machine(BaseMachine):
                     doc.get('job_id'), path)
 
     def _stop_feeder(self) -> None:
-        """Stop and drop the pulse feeder, if one is alive. Safe to repeat."""
+        """Stop and drop the pulse feeder, if one is alive. Safe to repeat.
+        A feeder whose thread outlives the stop's join is kept: a write of
+        its could still land, so the park refuses to run while it is held
+        (_return_home), and the next stop tries it again. A shutdown waits
+        a shorter time for the thread."""
         feeder, self._feeder = self._feeder, None
         if feeder is not None:
-            feeder.stop()
+            if self._shutting_down:
+                feeder.stop(SHUTDOWN_FEEDER_JOIN_S)
+            else:
+                feeder.stop()
+            if getattr(feeder, 'alive', False):
+                self._feeder = feeder
 
     def _feed_and_run(self, msg: dict, source, lid_gated: bool) -> None:
         """The job from its first byte in the ring to the end of its run.
@@ -1402,8 +1489,7 @@ class Machine(BaseMachine):
         if not self._feeder.wait_primed():
             logger.error('could not load the job into the ring: %s',
                          self._feeder.error)
-            self._feeder.stop()
-            self._feeder = None
+            self._stop_feeder()
             self._running_action_cancelled = True
             return
         if self._feeder.finished:
@@ -1450,6 +1536,7 @@ class Machine(BaseMachine):
 
         # Configure for print, and wait for warm up
         if not self._running_action_cancelled:
+            self._run_currents = True
             self._config_from_pulse('run', self._motion_stats['header_data'])
             cooling_svc.set_mode('run')
             if msg['action_type'] == 'print':
@@ -1498,25 +1585,27 @@ class Machine(BaseMachine):
                 logger.error('run ended with %d of %s bytes fed; the job did not finish',
                              self._feeder.written, self._feeder.job_total)
                 self._running_action_cancelled = True
-            if self._feeder.finished:
+            feeder = self._feeder
+            if feeder.finished and not self._shutting_down:
                 # The step totals are what the end position is checked
                 # against, so let the accounting catch up before reading it.
-                self._feeder.settle()
-            self._feeder.stop()
-            self._motion_stats['size'] = self._feeder.written
-            self._motion_stats['stats'] = self._feeder.stats
+                # A shutdown does not wait for it: the totals are for the log.
+                feeder.settle()
+            # The job's feed is over. The park that may follow writes its own
+            # small program and must not inherit this one's state; a feeder
+            # whose thread outlived its stop stays held, and refuses the park.
+            self._stop_feeder()
+            self._motion_stats['size'] = feeder.written
+            self._motion_stats['stats'] = feeder.stats
             self._motion_stats['run_time'] = motion_run_time(
-                self._motion_stats, self._feeder.written)
+                self._motion_stats, feeder.written)
             # What the service's compression actually bought, per job. This
             # is the number the memory guards are sized against, so it is
             # worth having in the log rather than inferred from a capture.
             if source.body_size:
                 logger.info('pulse data: %d bytes of body, %d bytes of program (%.1f:1)',
-                            source.body_size, self._feeder.written,
-                            self._feeder.written / source.body_size)
-            # The job's feed is over. The park that may follow writes its own
-            # small program and must not inherit this one's state.
-            self._feeder = None
+                            source.body_size, feeder.written,
+                            feeder.written / source.body_size)
             self._latch_lock()
             cooling_svc.set_armed(False)
             pos = cnc.position
@@ -1543,6 +1632,25 @@ class Machine(BaseMachine):
             # The process is going down: no new motion. No success is
             # reported; the service re-hunts on the next session.
             logger.warning('return home skipped: shutting down')
+            return
+        if self._ended_outside:
+            # The run ended on a stop this client did not make (an engine
+            # fail tier, a supervisor, an underrun, a kernel fault): no new
+            # motion follows it, and the counters a park is computed from
+            # are not to be trusted after some of them. No success is
+            # reported; the service hunts for the head again.
+            logger.warning('return home skipped: the run was stopped from outside')
+            return
+        state = cnc.state
+        if state is not MachineState.IDLE:
+            # A fault, a disable, an underrun, or a run still playing: the
+            # kernel refuses a run, the position is not to be trusted, or
+            # the ring is not this park's to clear. A stop is written (it
+            # acknowledges an underrun and is refused in a fault). No
+            # success is reported; the service hunts for the head again.
+            logger.error('return home: the kernel reads %s, not idle; not parking',
+                         state.name.lower())
+            self._stop_quietly('return home')
             return
         if self._feeder is not None:
             # Never with a feeder alive: it would refill the ring behind the
@@ -1608,7 +1716,8 @@ class Machine(BaseMachine):
         latch, and the job does not start on it. The verdict must permit
         fire and carry the engine's acknowledgment of the armed window
         (armed): the first fire waits for it. The cool-down follows a
-        finished job and is not supervised.
+        finished job and is not supervised; a shutdown ends it at its next
+        slice.
         """
         keys = {'warm_up': ('MOTION.WARM_UP_DELAY', WARM_UP_DEFAULT_S),
                 'cool_down': ('MOTION.COOL_DOWN_DELAY', COOL_DOWN_DEFAULT_S)}
@@ -1652,6 +1761,11 @@ class Machine(BaseMachine):
                     self._running_action_cancelled = True
                     set_button_color(ButtonColor.OFF)
                     return seconds - remaining
+            elif self._shutting_down:
+                # The process is going down: the rest of the cool-down is
+                # the engine's own end of session.
+                logger.info('cool down ended early: shutting down')
+                return seconds - remaining
             piece = min(DWELL_SLICE_S, remaining)
             sleep(piece)
             remaining -= piece
@@ -1757,6 +1871,8 @@ class Machine(BaseMachine):
             if retraced < want:
                 logger.info('retracing %d ticks of the %d asked for; that is what '
                             'the ring still holds', retraced, want)
+            if self._stopped_since_the_pass('a backward run'):
+                return True, None
             try:
                 cnc.resume(-retraced)
             except OSError as e:
@@ -1784,6 +1900,8 @@ class Machine(BaseMachine):
                 if extra <= history:
                     logger.info('the resume needs a %d-byte lead and %d were retraced; '
                                 'retracing %d more', need, room, extra)
+                    if self._stopped_since_the_pass('a backward run'):
+                        return True, None
                     try:
                         cnc.resume(-extra)
                     except OSError as e:
@@ -1838,12 +1956,65 @@ class Machine(BaseMachine):
 
     def _resume_retraced(self, lead: int) -> bool:
         """Pick the program back up after a retraced hold, with the laser
-        off for the ``lead`` _retrace sized."""
+        off for the ``lead`` _retrace sized. False when the resume is not
+        made (a stop that came since the pass read its state) or is
+        refused: the caller cancels."""
+        if self._stopped_since_the_pass('the resume'):
+            return False
         logger.info('resuming (laser lead %d ticks)', lead)
         try:
             cnc.resume(lead)
         except OSError as e:
             logger.error('resume refused (%s); canceling', e)
+            return False
+        return True
+
+    def _stopped_since_the_pass(self, what: str) -> bool:
+        """The last look before a write that starts motion or unlocks the
+        latch inside a run: the run start, a backward run, a resume, an
+        unlock. A pass reads the shutdown, the cancel and the verdict once,
+        at its top; a pause or a hold then stops, waits for the ramp,
+        retraces and unlocks in one piece, and a stop that lands inside
+        that piece, or before the run start (the
+        stop signal's handler, a service cancel, the engine's FIRE or
+        CRASH) must not be followed by motion or by an unlock. True when
+        one has landed: the caller writes nothing, and the run ends as an
+        abort at once or at its next pass (a lit run locks the latch as
+        it ends). For the engine's fail tiers the fault is reported and
+        the run canceled and marked as stopped from outside here, so no
+        park follows. What is left is a stop that lands between this look
+        and the write after it."""
+        if self._shutting_down or self._running_action_cancelled:
+            logger.warning('%s not written: the %s', what,
+                           'process is going down' if self._shutting_down
+                           else 'action was canceled')
+            return True
+        v = cooling_svc.verdict() if cooling_svc.armed else None
+        if v and v.get('verdict') in ENGINE_STOP_VERDICTS:
+            logger.error('%s not written: cooling verdict %s, the engine stopped the job',
+                         what, v.get('verdict'))
+            self._fault_report(v)
+            self._running_action_cancelled = True
+            self._ended_outside = True
+            return True
+        return False
+
+    def _unlock_in_run(self) -> bool:
+        """The latch unlocked inside a run, for the press that resumes it,
+        unless a stop has landed since the pass read its state."""
+        if self._stopped_since_the_pass('the latch unlock'):
+            return False
+        return self._latch_unlock()
+
+    @staticmethod
+    def _stop_quietly(what: str) -> bool:
+        """A stop written where the kernel may refuse it (it answers EPERM
+        in a fault) or may already be idle: a refusal is logged, never
+        raised. True when the write took."""
+        try:
+            cnc.stop()
+        except OSError as e:
+            logger.warning('%s: the kernel refused the stop (%s)', what, e)
             return False
         return True
 
@@ -1953,6 +2124,26 @@ class Machine(BaseMachine):
             set_button_color(ButtonColor.WHITE)
         self._button_edges = 0
         self._run_wake.clear()
+        if park and self._shutting_down:
+            # The shutdown came while the park was being written: its stop
+            # found the kernel idle, and a run asked for now would play the
+            # whole park after it. No run; the stop is written again for a
+            # kernel anything else started.
+            logger.warning('return home: shutting down; the park does not run')
+            self._stop_quietly('return home')
+            return True
+        if not park and self._stopped_since_the_pass('the run'):
+            # The last look before the run start: a stop that landed since
+            # the checks above (the stop signal's handler, a cancel, the
+            # engine's FIRE or CRASH) starts nothing. The latch is locked
+            # here, as the run's end would lock it.
+            self._latch_lock()
+            if lit:
+                cooling_svc.set_armed(False)
+            self._running_action_cancelled = True
+            if not self.homing_session:
+                set_button_color(ButtonColor.OFF)
+            return True
         cnc.run()
         # Wait for state transition
         wait_time = 20
@@ -2072,11 +2263,32 @@ class Machine(BaseMachine):
                              cnc.position.bytes.processed)
                 cnc.stop()
                 self._running_action_cancelled = True
+                self._ended_outside = True
+                aborted = True
+                break
+            if v and v.get('verdict') in ENGINE_STOP_VERDICTS:
+                # The engine's fail tier: it has stopped the kernel and
+                # locked the latch itself, and is ending this client. The
+                # job ends here, whatever the kernel reads on this pass (a
+                # stop's ramp still reads running): the latch locked, a stop
+                # of this loop's own, no retrace, no resume, and no park
+                # after it. The fail tiers never offer a resume.
+                logger.error('cooling verdict %s: the engine stopped the job; it ends here',
+                             v.get('verdict'))
+                if pausable:
+                    self._fault_report(v)
+                self._latch_lock()
+                self._stop_quietly('fail tier')
+                self._wait_kernel_idle()
+                self._running_action_cancelled = True
+                self._ended_outside = True
                 aborted = True
                 break
             if (state is not MachineState.RUNNING and not paused and not feed_held
                     and not verdict_held):
-                break                       # program ended, or the kernel faulted
+                # The program ended, or the kernel faulted or cannot be
+                # read: whatever is not idle gets a stop below.
+                break
             # The openings are taken before the level read: one the switch
             # thread counts after the take is seen by that read, or taken on
             # the next pass, never cleared unread.
@@ -2101,6 +2313,14 @@ class Machine(BaseMachine):
                 logger.warning('%s mid-run; stopping motion', enclosure)
                 self._running_action_cancelled = True
                 aborted = True
+            elif self._shutting_down:
+                # No run plays on once the process is going down: not a park,
+                # which ignores the cancel and the lid, and not a run whose
+                # cancel an action accepted after the stop has reset.
+                logger.warning('shutting down mid-%s; stopping motion', 'park' if park else 'run')
+                if not park:
+                    self._running_action_cancelled = True
+                aborted = True
             if aborted:
                 if not paused and not feed_held and not verdict_held:
                     cnc.stop()
@@ -2115,7 +2335,7 @@ class Machine(BaseMachine):
             # the button breathes only from then, and the press that
             # resumes it is taken with the latch unlocked.
             if lit and paused and verdict_latched and v_resume and v_fire_ok:
-                if self._latch_unlock():
+                if self._unlock_in_run():
                     verdict_latched = False
             if verdict_held:
                 if pausable and v:
@@ -2136,7 +2356,7 @@ class Machine(BaseMachine):
                         # holds the latch) leaves the job held: no press is
                         # asked for, the unlock is tried again on the next
                         # pass, and the hold's bound still ends it.
-                        if verdict_latched and self._latch_unlock():
+                        if verdict_latched and self._unlock_in_run():
                             verdict_latched = False
                         if not verdict_latched:
                             self._button_edges = 0
@@ -2388,7 +2608,7 @@ class Machine(BaseMachine):
                     self._running_action_cancelled = True
                     aborted = True
                     break
-                if relock and not self._latch_unlock():
+                if relock and not self._unlock_in_run():
                     # The cooling engine holds the latch: the job waits
                     # paused as a latch the verdict locked does, dark.
                     verdict_latched = True
@@ -2409,27 +2629,41 @@ class Machine(BaseMachine):
             self._latch_lock()
         end_state = cnc.state
         logger.info('current state: %s' % end_state)
-        if not aborted and end_state is not MachineState.IDLE:
-            # The kernel left the run on its own (a fault, a disable): the
+        if end_state is not MachineState.IDLE:
+            # The kernel left the run on its own (a fault, a disable, an
+            # underrun a backward run met), its state cannot be read, or a
+            # stop this loop wrote had not ended within its wait: the
             # program did not end, and the position is not to be trusted.
             # Never ':completed' - the service would dead-reckon from it.
+            # A stop is written whatever the state: it acknowledges an
+            # underrun, which the kernel wants before any other run, it is
+            # refused in a fault, and it is waited for where the kernel
+            # still runs.
             logger.error('run ended in kernel state %s; the job did not finish',
                          end_state.name.lower())
+            self._stop_quietly('run')
+            if end_state is MachineState.RUNNING:
+                self._wait_kernel_idle()
             self._running_action_cancelled = True
+            self._ended_outside = True
             aborted = True
-        elif not aborted and not park:
+        elif not aborted:
             # Idle short of the program's end: something other than this
             # loop stopped the run (the cooling engine's own stop on a
-            # fail tier, a supervisor). The job did not finish.
+            # fail tier, a supervisor). The job did not finish; a park cut
+            # short the same way did not either, and reports no success.
             try:
                 pos = cnc.position
                 short = pos.bytes.processed < pos.bytes.total
             except (OSError, ValueError):
                 short = False
             if short:
-                logger.error('run stopped short: %d of %d bytes played; the job '
-                             'did not finish', pos.bytes.processed, pos.bytes.total)
-                self._running_action_cancelled = True
+                logger.error('run stopped short: %d of %d bytes played; the %s '
+                             'did not finish', pos.bytes.processed, pos.bytes.total,
+                             'park' if park else 'job')
+                if not park:
+                    self._running_action_cancelled = True
+                    self._ended_outside = True
                 aborted = True
         if not self.homing_session:
             set_button_color(ButtonColor.OFF)
@@ -2496,7 +2730,7 @@ class Machine(BaseMachine):
         thread = getattr(self, '_action_thread', None)
         if thread is not None and thread.is_alive():
             logger.info('waiting for the running action to stop')
-            thread.join(10.0)
+            thread.join(SHUTDOWN_ACTION_JOIN_S)
             if thread.is_alive():
                 logger.error('the running action did not stop')
         self._safe_steps('shutdown', (
