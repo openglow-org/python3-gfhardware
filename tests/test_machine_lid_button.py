@@ -175,8 +175,11 @@ class FakeCNC:
         self.stop_reads = 0
         self._ramping = False
         self._backward = False
-        self.processed = 100
-        self.total = 1000
+        # The job's bytes played and in all: history enough behind the play
+        # position for any backward run a case asks, as the kernel's
+        # max_backtrack guarantees, unless a case says otherwise.
+        self.processed = 100000
+        self.total = 1000000
         self.latch = 1
         self.hw_latch = 1
         # The cooling engine holds its own lock: the kernel refuses an
@@ -208,12 +211,14 @@ class FakeCNC:
         self.step_freq_error = None
         # The job's bytes by counter value, for the backward run's ticks
         # (None: step bytes only); each backward run as (from, asked, to);
-        # the run still playing; a position read that fails; and every
-        # unlock made while a backward run still played.
+        # the run still playing; a position read that fails, and how many
+        # next reads fail once each; and every unlock made while a backward
+        # run still played.
         self.stream = None
         self.runs = []
         self._walking = None
         self.position_error = None
+        self.blind_reads = 0
         self.unlocked_walking = []
         # The fault lines cnc/faults reads, and whether they still read
         # asserted (enable then leaves the kernel in its fault).
@@ -400,6 +405,9 @@ class FakeCNC:
             processed = start - (start - end) // 3
         if self.position_error is not None:
             raise self.position_error
+        if self.blind_reads:
+            self.blind_reads -= 1
+            raise OSError(errno.EIO, 'EIO')
         return Position(x, y, z, PulsPosition(self.total, processed))
 
 
@@ -754,9 +762,13 @@ def retrace_on(m, stream, stop, tick, ramp, budget=10 ** 6, feeder=None, acts=No
 def on_backward(acts):
     """Make the fake kernel's backward runs go wrong, by their order: acts
     maps 1 (the first run) or 2 (the extra run) to 'refuse' (EPERM, no run),
-    'blind' (the counter unreadable from the run on), 'see' (readable again)
-    'fault' (the engine faults during the run) or 'underrun' (the run meets
-    the dead stop under a live feed)."""
+    'blind' (the counter unreadable from the run on), 'blind once' (the
+    counter unreadable for the one read after the run), 'see' (readable again)
+    'fault' (the engine faults during the run), 'underrun' (the run meets
+    the dead stop under a live feed), 'stopped short' (another writer, an
+    init script, stops the run a third of the way and locks the latch,
+    with no write of this client's) or 'stopped 1 short' (the same, the
+    run ending 1 byte short of its waypoint)."""
     resume, count = CNC.resume, [0]
 
     def wrapped(steps):
@@ -766,8 +778,16 @@ def on_backward(acts):
         if act == 'refuse':
             raise OSError(errno.EPERM, 'EPERM')
         resume(steps)
-        if act == 'blind':
+        if act in ('stopped short', 'stopped 1 short'):
+            start = CNC._walking[0]
+            short = (-steps) // 3 if act == 'stopped short' else -steps - 1
+            CNC._walking = (start, start - short)
+            CNC.outside_stop()
+            CNC.latch = CNC.hw_latch = 1
+        elif act == 'blind':
             CNC.position_error = OSError(errno.EIO, 'EIO')
+        elif act == 'blind once':
+            CNC.blind_reads = 1
         elif act == 'see':
             CNC.position_error = None
         elif act == 'fault':
@@ -957,11 +977,16 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(stops, [0.05])
 
     def test_a_run_that_never_fires_starts_locked(self):
-        # A motion meets the latch a predecessor left unlocked.
-        CNC.latch = CNC.hw_latch = 0
-        CNC.run_reads = 3
-        self.assertFalse(self.m._run_loop())
-        self.assertEqual(CNC.starts, [('run', 1, 1)])
+        # A motion, and a hunt (with the lid open, which does not gate it),
+        # meet the latch a predecessor left unlocked: each starts locked.
+        for name, lid_gated in (('a motion', True), ('a hunt', False)):
+            with self.subTest(name):
+                self.setUp()
+                SW.word[InputSwitch.SW_DOORS] = lid_gated
+                CNC.latch = CNC.hw_latch = 0
+                CNC.run_reads = 3
+                self.assertFalse(self.m._run_loop(lid_gated=lid_gated))
+                self.assertEqual(CNC.starts, [('run', 1, 1)])
 
     def test_interlock_open_mid_run_stops_and_cancels(self):
         SW.open_interlock(delay=0.05)
@@ -1123,10 +1148,12 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(CNC.writes.count(('run', 1)), 1)          # the job only
 
     def test_feed_failure_mid_run_stops_the_job(self):
-        # The feeder cannot get the rest of the job into the ring: what is
-        # already in there would keep playing, so the run has to be stopped.
+        # The feeder cannot get the rest of the job into the ring at 0.25 s:
+        # what is already in there would keep playing, so the run is
+        # stopped on the first pass after the failure (0.1 s apart), long
+        # before the feed watchdog's bound would.
         class DeadFeeder:
-            error = OSError(5, 'I/O error')
+            error = None
             finished = False
             written = 0
             chunk = 0
@@ -1134,14 +1161,16 @@ class RunLoopTests(unittest.TestCase):
             def stop(self, timeout=5.0):
                 pass
 
-        self.m._feeder = DeadFeeder()
-        try:
-            aborted = self.m._run_loop()
-        finally:
-            self.m._feeder = None
+        clock = MachineClock(self, self.m)
+        stops = self._stops_at(clock)
+        feeder = self.m._feeder = DeadFeeder()
+        self.addCleanup(setattr, self.m, '_feeder', None)
+        clock.at(0.25, lambda: setattr(feeder, 'error', OSError(5, 'I/O error')))
+        aborted = self.m._run_loop()
         self.assertTrue(aborted)
         self.assertTrue(self.m._running_action_cancelled)
-        self.assertIn(('stop', 1), CNC.writes)
+        self.assertEqual(len(stops), 1)
+        self.assertLessEqual(stops[0], 0.25 + 0.1 + 1e-6)     # the next pass
 
     # -- button pause / resume (prints) --------------------------------
 
@@ -1232,7 +1261,8 @@ class RunLoopTests(unittest.TestCase):
         # where the backtrack is lengthened to cover it. A short history
         # shortens the retrace and the lead with it, down to that minimum;
         # shorter than the minimum, or a backtrack refused, on both reads of
-        # the history, or a tick that cannot be read, and there is no resume
+        # the history, or a tick or a play position that cannot be read (no
+        # backward run asked for), and there is no resume
         # (None: the job is canceled at the pause). A short read or a
         # refusal reads the history again and asks once more. No readback
         # asks for the distance the lead needs, at any tick, and lets the
@@ -1279,6 +1309,7 @@ class RunLoopTests(unittest.TestCase):
              [('resume', -3423), ('resume', 3373)]),
             ('no tick', lambda: setattr(CNC, 'step_freq_error', OSError(5, 'EIO')), []),
             ('no power-byte count', no_count, []),
+            ('no play position', lambda: setattr(CNC, 'position_error', OSError(5, 'EIO')), []),
         )
         self.addCleanup(setattr, self.m, '_feeder', None)
         try:
@@ -1590,6 +1621,19 @@ class StartGateTests(unittest.TestCase):
         SW.word[InputSwitch.SW_DOORS] = False
         self.assertTrue(self.m._safe_to_move(lid_gated=False))
         self.assertFalse(self.m._safe_to_move(lid_gated=True))
+
+    def test_a_kernel_that_is_not_idle_moves_nothing(self):
+        # A job starts from an idle kernel only: not over a run still
+        # playing, and not in a fault, gated on the lid or not.
+        for state in (MachineState.RUNNING, MachineState.FAULT):
+            with self.subTest(state.name):
+                CNC.__init__()
+                if state is MachineState.RUNNING:
+                    CNC.run()
+                else:
+                    CNC._state = state
+                self.assertFalse(self.m._safe_to_move(lid_gated=True))
+                self.assertFalse(self.m._safe_to_move(lid_gated=False))
 
     def _coolant(self, c):
         self.addCleanup(setattr, machine_mod.temp_sensor.water_2, 'C', machine_mod.temp_sensor.water_2.C)
@@ -3199,6 +3243,39 @@ class FeederExitTests(unittest.TestCase):
                            w.index(('run', 1)), 'the job end relocks')
         self.assertLess(EVENTS.index('button:pressed'), EVENTS.index('print:warmup:starting'),
                         'the warm-up is announced after the press')
+        self.assertEqual(CNC.streaming_writes[:1], [0], 'the job starts out of live-feed mode')
+
+    def test_a_job_that_cannot_be_loaded_never_arms(self):
+        # The feeder could not get the job into the ring (a write error, or
+        # its refusal of a FIRE byte before any power byte): the print is
+        # canceled before the armed session opens, with no unlock and no
+        # run. On machine time: an arm would wait out the button's timeout.
+        class Unprimed(self.JobFeeder):
+            def wait_primed(self, timeout=120.0):
+                self.error = OSError(errno.EIO, 'the ring refused the write')
+                return False
+        self._make_feeder = lambda source, dev, fire_allowed=True: Unprimed(finished=False)
+        machine_mod.PulseFeeder = self._make_feeder
+        MachineClock(self, self.m)
+        CNC.xy_steps = (0, 0)
+        self.m._motion_locked(self._print(), None)
+        self.assertTrue(self.m._running_action_cancelled)
+        self.assertNotIn(True, COOL.arms)
+        self.assertNotIn(('laser_latch', 0), CNC.writes)
+        self.assertNotIn(('run', 1), CNC.writes)
+
+    def test_a_finished_print_returns_from_its_run_disarmed(self):
+        # The job end's disarm: a print that ran to its end comes back from
+        # its run with the armed session closed.
+        self.long_job = False
+        CNC.run_reads = 3
+        self.m._motion_stats = {'header_data': {'STfr': 10000}}
+        self.m._feeder = self._make_feeder(None, None)
+        SW.press(delay=0.05)
+        self.m._feed_and_run(self._print(), self.Source(), True)
+        self.assertFalse(self.m._running_action_cancelled)
+        self.assertIn(True, COOL.arms)
+        self.assertFalse(COOL.armed)
 
     def test_an_unlock_the_cooling_engine_refuses_cancels_the_print_and_asks_for_no_press(self):
         # The engine locked its own hold after the verdict was read: the
@@ -3244,15 +3321,16 @@ class FeederExitTests(unittest.TestCase):
 
     def test_a_verdict_that_closes_or_goes_missing_during_the_warm_up_relocks_and_cancels(self):
         # A 3 s warm-up on machine time, the press at 0.05; at 0.35 the
-        # verdict refuses fire, or goes missing. The job ends within the
-        # warm-up's slice.
+        # verdict refuses fire, or goes missing, or the service cancels the
+        # print. The job ends within the warm-up's slice.
         set_cfg('MOTION.WARM_UP_DELAY', '3')
         set_cfg('MOTION.COOL_DOWN_DELAY', '0')
         self.addCleanup(set_cfg, 'MOTION.WARM_UP_DELAY', None)
         self.addCleanup(set_cfg, 'MOTION.COOL_DOWN_DELAY', None)
         rows = (('refuses fire', lambda: (setattr(COOL, '_fire_ok', False), setattr(COOL, 'name', 'SENSOR'))),
                 ('goes missing', lambda: setattr(COOL, 'stale', True)),
-                ('withdraws its acknowledgment', lambda: setattr(COOL, 'ack', False)))
+                ('withdraws its acknowledgment', lambda: setattr(COOL, 'ack', False)),
+                ('canceled', lambda: setattr(self.m, '_running_action_cancelled', True)))
         for name, close in rows:
             with self.subTest(name):
                 self.tearDown()
@@ -3304,6 +3382,119 @@ class FeederExitTests(unittest.TestCase):
         self.assertEqual(CNC.latch, 1, 'the latch, unlocked for the press, is locked again')
         self.assertNotIn(('run', 1), CNC.writes)
         self.assertFalse(COOL.armed)
+
+    def _no_warm_up(self, at_run_config):
+        """No warm-up and no cool-down; at_run_config runs as the run's
+        configuration reports the run mode, after the press."""
+        set_cfg('MOTION.WARM_UP_DELAY', '0')
+        set_cfg('MOTION.COOL_DOWN_DELAY', '0')
+        self.addCleanup(set_cfg, 'MOTION.WARM_UP_DELAY', None)
+        self.addCleanup(set_cfg, 'MOTION.COOL_DOWN_DELAY', None)
+        CNC.xy_steps = (0, 0)
+        vars(COOL).pop('set_mode', None)
+        set_mode = COOL.set_mode
+
+        def mode(m):
+            set_mode(m)
+            if m == 'run':
+                at_run_config()
+        COOL.set_mode = mode
+        self.addCleanup(vars(COOL).pop, 'set_mode', None)
+
+    def test_every_way_out_of_a_job_locks_and_disarms_before_the_feeder_stops(self):
+        # The latch, unlocked for the press, is locked and then the session
+        # disarmed on the way out of the job, before the feeder's stop (a
+        # join of up to 5 s), the park and the cool-down: every disarm sees
+        # the latch locked. With no warm-up, a cancel that lands between
+        # the press and the run is read first by the run's own checks, and
+        # the run is skipped, with it the job end's lock and disarm. In a
+        # 3 s warm-up on machine time, a switch read that raises at 0.35
+        # (outside the run, whose own guard locks) leaves the job body by
+        # the exception. When the lock write fails there too, the disarm is
+        # still made and the switch read's exception is the one that leaves.
+        stand_ins = ((SW, 'all_switches'), (CNC, 'laser_latch'),
+                     (COOL, 'set_armed'), (COOL, 'set_mode'))
+        for fake, attr in stand_ins:
+            self.addCleanup(vars(fake).pop, attr, None)
+        for name in ('a cancel no check reads', 'a switch read that raises',
+                     'a switch read that raises, the lock failing'):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                for fake, attr in stand_ins:
+                    vars(fake).pop(attr, None)
+                fault = OSError(errno.EIO, 'EIO')
+                if name == 'a cancel no check reads':
+                    self._no_warm_up(lambda: setattr(self.m, '_running_action_cancelled', True))
+                    SW.press(delay=0.05)
+                else:
+                    set_cfg('MOTION.WARM_UP_DELAY', '3')
+                    set_cfg('MOTION.COOL_DOWN_DELAY', '0')
+                    self.addCleanup(set_cfg, 'MOTION.WARM_UP_DELAY', None)
+                    self.addCleanup(set_cfg, 'MOTION.COOL_DOWN_DELAY', None)
+                    clock = MachineClock(self, self.m)
+                    CNC.xy_steps = (0, 0)
+                    clock.press(0.05)
+                    reads, latch = SW.all_switches, CNC.laser_latch
+
+                    def failing():
+                        if clock.elapsed >= 0.35:
+                            raise fault
+                        return reads()
+
+                    def lock(v):
+                        if v and clock.elapsed >= 0.35 and name.endswith('failing'):
+                            raise OSError(errno.EIO, 'the latch write failed')
+                        latch(v)
+                    SW.all_switches = failing
+                    CNC.laser_latch = lock
+                real, seen, disarms = self.m._stop_feeder, [], []
+
+                def stop_feeder():
+                    seen.append((CNC.latch, COOL.armed))
+                    real()
+                self.m._stop_feeder = stop_feeder
+                set_armed = COOL.set_armed
+
+                def arming(v):
+                    if not v:
+                        disarms.append(CNC.latch)
+                    set_armed(v)
+                COOL.set_armed = arming
+                if name == 'a cancel no check reads':
+                    self.m._motion_locked(self._print(), None)
+                    self.assertTrue(self.m._running_action_cancelled)
+                else:
+                    with self.assertRaises(OSError) as raised:
+                        self.m._motion_locked(self._print(), None)
+                    self.assertIs(raised.exception, fault)
+                self.assertIn(('laser_latch', 0), CNC.writes)       # unlocked for the press
+                self.assertNotIn(('run', 1), CNC.writes)
+                if name.endswith('failing'):
+                    self.assertEqual(seen[0], (0, False))
+                else:
+                    self.assertEqual(seen[0], (1, False))
+                    self.assertTrue(disarms)
+                    self.assertNotIn(0, disarms, 'a disarm before the lock')
+
+    def test_an_interlock_loop_opened_after_the_press_starts_no_run(self):
+        # No warm-up reads the loop between the press and the run: the run
+        # start reads it, as a level and as an opening counted since the
+        # press (the loop opened and closed again), and starts nothing.
+        for name, edges in (('open', (True,)), ('opened and closed again', (True, False))):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                self._no_warm_up(lambda edges=edges: [SW._edge(InputSwitch.SW_INTERLOCK, v)
+                                                      for v in edges])
+                clock = MachineClock(self, self.m)     # a run that starts never ends
+                clock.press(0.05)
+                self.m._motion_locked(self._print(), None)
+                self.assertTrue(self.m._running_action_cancelled)
+                self.assertIn(('laser_latch', 0), CNC.writes)   # unlocked for the press
+                self.assertNotIn(('run', 1), CNC.writes)
+                self.assertEqual(CNC.latch, 1)
+                self.assertFalse(COOL.armed)
 
     # -- a live feed that did not land, or did not finish -----------------
     def test_a_live_feed_that_cannot_be_declared_cancels_before_the_run(self):
@@ -3372,6 +3563,47 @@ class FeederExitTests(unittest.TestCase):
                          [('x_current', 33), ('y_current', 5)])
         self.assertLess(w.index(('stop', 1)), w.index(('laser_latch', 1)))
         self.assertLess(w.index(('laser_latch', 1)), w.index(('x_current', 33)))
+
+    def test_a_print_that_raises_mid_run_is_stopped_locked_failed_and_cleaned_up(self):
+        # The whole action, from the service's dispatch through the action
+        # thread: once the run plays, the switch read fails (an OSError from
+        # the evdev ioctl). The run is stopped and the latch locked before
+        # the feeder's stop, the service hears ':failed', and the action's
+        # cleanup leaves the machine idle and disarmed, the lens locked out
+        # of the pulse path, and the claim free.
+        q = self.m._q_msg_tx = queue.Queue()
+        self.m.running_action_id = None             # no action claimed yet
+        self.m._motion = lambda msg: self.m._motion_locked(msg, None)
+        real, reads = SW.all_switches, []
+
+        def failing():
+            if ('run', 1) in CNC.writes:
+                reads.append(1)
+                if len(reads) > 1:
+                    raise OSError(errno.EIO, 'EIO')
+            return real()
+        SW.all_switches = failing
+        self.addCleanup(vars(SW).pop, 'all_switches', None)
+        SW.press(delay=0.05)
+        self.m.run_puls({'id': 42, 'action_type': 'print', 'status': 'ready', 'motion_url': 'x'})
+        self.m._action_thread.join(10)
+        self.assertFalse(self.m._action_thread.is_alive())
+        events = []
+        while not q.empty():
+            frame = json.loads(q.get())
+            if 'event' in frame:                    # not the progress frames
+                events.append(frame['event'])
+        self.assertEqual(events, ['print:starting', 'print:failed'])
+        w = CNC.writes
+        after = w[w.index(('run', 1)) + 1:]
+        self.assertEqual(after[:2], [('laser_latch', 1), ('stop', 1)])
+        self.assertIn(('feeder_stop', 1), after[2:])
+        self.assertIn(('motor_lock', '8'), after)
+        self.assertEqual(CNC.latch, 1)
+        self.assertIs(CNC.state, MachineState.IDLE)
+        self.assertFalse(COOL.armed)
+        self.assertEqual(COOL.mode, 'idle')
+        self.assertIsNone(self.m.running_action_id)
 
     def test_a_feeder_that_outlives_its_stop_is_kept_and_refuses_the_park(self):
         # A feeder thread still alive after the stop's join could land one
@@ -3651,18 +3883,75 @@ class KernelFaultTests(unittest.TestCase):
 
     def test_the_shutdown_waits_for_the_action_by_its_own_bound(self):
         # forgectrl kills a controller 5 s after its SIGTERM: the shutdown
-        # joins the action's thread for its own, shorter bound.
+        # joins the action's thread for its own, shorter bound. A run plays
+        # that the stand-in action does not stop: the shutdown stops it and
+        # locks the latch before the wait, and locks it again after the
+        # wait, over an arm that was past its cancel check and unlocked
+        # while the shutdown waited.
+        CNC.run()
+        CNC.latch = CNC.hw_latch = 0
+
         class Action:
             joined = None
+            seen = None
 
             def is_alive(self):
                 return True
 
             def join(self, timeout=None):
                 self.joined = timeout
+                self.seen = (CNC.latch, ('stop', 1) in CNC.writes)
+                CNC.laser_latch(0)          # the arm's unlock, past its cancel check
         action = self.m._action_thread = Action()
         self.m._shutdown()
         self.assertEqual(action.joined, machine_mod.SHUTDOWN_ACTION_JOIN_S)
+        self.assertEqual(action.seen, (1, True))
+        self.assertEqual(CNC.latch, 1)
+        self.assertIs(CNC.state, MachineState.IDLE)
+
+    def test_an_exception_in_a_run_locks_and_stops_before_it_goes_on(self):
+        # A switch read that fails mid-run (an OSError from the evdev ioctl)
+        # leaves a lit run with the program still playing: the latch is
+        # locked, then the stop written, before the exception goes on to the
+        # job's unwind, the feeder's join and the action's cleanup. A lock
+        # write that fails there too leaves the stop still written, and the
+        # switch read's exception is the one that goes on.
+        self.addCleanup(vars(SW).pop, 'all_switches', None)
+        self.addCleanup(vars(CNC).pop, 'laser_latch', None)
+        for name in ('the lock goes through', 'the lock write fails'):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                vars(SW).pop('all_switches', None)
+                vars(CNC).pop('laser_latch', None)
+                MachineClock(self, self.m)
+                real, reads, latch = SW.all_switches, [], CNC.laser_latch
+                fault = OSError(errno.EIO, 'EIO')
+
+                def failing():
+                    if ('run', 1) in CNC.writes:
+                        reads.append(1)
+                        if len(reads) > 2:
+                            raise fault
+                    return real()
+
+                def lock(v):
+                    if v and reads[2:] and name == 'the lock write fails':
+                        raise OSError(errno.EIO, 'the latch write failed')
+                    latch(v)
+                SW.all_switches = failing
+                CNC.laser_latch = lock
+                CNC.latch = CNC.hw_latch = 0
+                COOL.armed = True
+                self.m._press_live = True
+                with self.assertRaises(OSError) as raised:
+                    self.m._run_loop(pausable=True, lit=True)
+                self.assertIs(raised.exception, fault)
+                w = CNC.writes
+                self.assertEqual(w[w.index(('run', 1)) + 1:],
+                                 [('laser_latch', 1), ('stop', 1)]
+                                 if name == 'the lock goes through' else [('stop', 1)])
+                self.assertIs(CNC.state, MachineState.IDLE)
 
     def test_cleanup_locks_the_lens_once_the_stop_has_ended(self):
         # An action that raised mid-run: the stop decelerates for a few
@@ -4487,6 +4776,58 @@ class VerdictHoldTests(unittest.TestCase):
         self.assertEqual(len([w for w in CNC.writes if w[0] == 'resume' and w[1] < 0]), 1)
         self.assertNotIn(('laser_latch', 0), CNC.writes)
 
+    def test_a_backward_run_stopped_short_from_outside_cancels_the_print(self):
+        # Another writer (an init script's stop, which locks the latch too)
+        # stops a backward run short of its waypoint: the retrace failed,
+        # and the print is canceled there. No unlock, no resume, no park
+        # after it (a stop this client did not make), and the latch ends
+        # locked. The button pause's run, the extra run of a pause whose
+        # resume window needs one, and a cooling hold's run alike, stopped
+        # a third of the way; the button pause's run and the extra run also
+        # stopped 1 byte short of the waypoint, where the room retraced
+        # still covers the lead. The presses at 0.50 and 1.00 resume
+        # nothing. A run whose end cannot be read is not known to be whole,
+        # and fails the same way (a park may follow that one: nobody else
+        # stopped it): the button pause's run, and the extra run where the
+        # room it would have retraced covers the lead, the counter readable
+        # again after that one read.
+        rows = (('the button pause', 1, 'stopped short'),
+                ('the button pause, 1 byte short', 1, 'stopped 1 short'),
+                ('the extra run', 2, 'stopped short'),
+                ('the extra run, 1 byte short', 2, 'stopped 1 short'),
+                ('a cooling hold', 1, 'stopped short'),
+                ('its end unread', 1, 'blind'),
+                ('the extra run, its end unread', 2, 'blind once'))
+        for name, run, act in rows:
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                clock = MachineClock(self, self.m)
+                CNC.xy_steps = (500, 300)
+                if run == 2:
+                    # Stopped 1 byte short or its end unread, the extra run
+                    # of this job still retraces the lead its window needs.
+                    self._job_that_retraces_twice(3500 if act == 'stopped short' else 3000)
+                on_backward({run: act})
+                self.addCleanup(vars(CNC).pop, 'resume', None)
+                if name == 'a cooling hold':
+                    clock.at(0.05, lambda: setattr(COOL, '_fire_ok', False))
+                    clock.at(0.30, self._release)
+                else:
+                    clock.press(0.05)
+                clock.press(0.50)
+                clock.press(1.00)
+                clock.at(1.50, lambda: setattr(CNC, '_reads_left', 1))
+                self.assertTrue(self._run())
+                self.assertTrue(self.m._running_action_cancelled)
+                self.assertTrue([w for w in CNC.writes if w[0] == 'resume' and w[1] < 0])
+                self.assertFalse([w for w in CNC.writes if w[0] == 'resume' and w[1] > 0])
+                self.assertNotIn(('laser_latch', 0), CNC.writes)
+                self.assertEqual(CNC.latch, 1)
+                if 'its end unread' not in name:
+                    self.m._return_home(None)
+                    self.assertNotIn(('clear_pulse', 1), CNC.writes)
+
     def test_a_cancel_between_a_holds_clearing_and_its_unlock_leaves_the_latch_locked(self):
         # The three unlocks inside a run: a button pause's own, after its
         # retrace; the re-arm of a hold whose verdict locked the latch; and
@@ -4903,12 +5244,12 @@ class VerdictHoldTests(unittest.TestCase):
         self.assertEqual([e for e in job_events() if e in ('print:paused', 'print:resumed')],
                          ['print:paused', 'print:resumed'])
 
-    def _job_that_retraces_twice(self):
+    def _job_that_retraces_twice(self, dense_until=3500):
         """A 28160 Hz print paused where its resume window needs one more
-        backward run: dense until 3500 bytes before the stop."""
+        backward run: dense until ``dense_until`` bytes before the stop."""
         at = 102436
         stream = (bytes([POWER]) * 128 + bytes([STEP]) * 128) * 800
-        stream = stream[:at - 3500] + bytes([STEP]) * 100000
+        stream = stream[:at - dense_until] + bytes([STEP]) * 100000
         CNC._step_freq, CNC.processed, CNC.total, CNC.stream = 28160, at, 10 ** 6, stream
         self.m._feeder = counted_feeder(stream)
         self.addCleanup(setattr, self.m, '_feeder', None)
@@ -5249,6 +5590,34 @@ class VerdictWaitTests(unittest.TestCase):
         held = [e for e in EVENTS if e.startswith('fault:') or e in ('print:paused', 'print:resumed')]
         self.assertEqual(held, ['fault:coolant_recoverable_alert:set', 'print:paused',
                                 'fault:coolant_recoverable_alert:reset'])
+
+    def test_a_service_cancel_ends_the_wait_at_its_next_pass(self):
+        # A cancel at 0.1 under a standing hold ends the wait at its next
+        # pass (0.5 s apart), not at the hold's bound; and a cancel that
+        # lands in the pass the verdict clears in wins over the clean
+        # verdict: the print the app paused is never told resumed. Either
+        # way the latch ends locked and the session disarmed.
+        for name, clear in (('under a standing hold', False), ('as the verdict clears', True)):
+            with self.subTest(name):
+                self.setUp()
+                self.m._hold_max_s = lambda: 5.0
+                COOL.armed = True
+                COOL._fire_ok = False
+                COOL.name = 'OVERTEMP'
+                clock = MachineClock(self, self.m)
+
+                def cancel(clear=clear):
+                    self.m._running_action_cancelled = True
+                    if clear:
+                        COOL._fire_ok, COOL.name = True, 'OK'
+                clock.at(0.1, cancel)
+                self.m._verdict_wait()
+                self.assertLess(clock.elapsed, 0.1 + 0.5 + 0.05)
+                self.assertTrue(self.m._running_action_cancelled)
+                self.assertEqual(CNC.latch, 1)
+                self.assertIn(('laser_latch', 1), CNC.writes)
+                self.assertFalse(COOL.armed)
+                self.assertNotIn('print:resumed', EVENTS)
 
     def test_an_unacknowledged_fault_ends_the_wait_at_once(self):
         self.m._hold_max_s = lambda: 1.0       # a wait that sat it out ends in a second

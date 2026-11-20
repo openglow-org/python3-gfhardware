@@ -6,6 +6,7 @@ SPDX-License-Identifier:    MIT
 """
 import errno
 import fcntl
+import functools
 import json
 import logging
 import math
@@ -427,6 +428,27 @@ class _JobProgress:
         logger.debug('%s: %d/%s', self._label, current, self._total)
 
 
+def _locks_and_stops_on_raise(run):
+    """The run's guard: an exception that leaves a run, from wherever in it,
+    locks the latch and then writes the stop before it goes on, so the
+    program does not play on, lit and unwatched, through the unwind, the
+    feeder's join and the action's cleanup. Each step runs whatever the
+    other did (the kernel refuses the stop in a fault) and neither hides
+    the exception, which goes on to the action's failure report and its
+    cleanup."""
+    @functools.wraps(run)
+    def guarded(self, *args, **kwargs):
+        try:
+            return run(self, *args, **kwargs)
+        except BaseException:
+            self._safe_steps('run', (
+                ('lock the laser latch', self._latch_lock),
+                ('stop motion', cnc.stop),
+            ))
+            raise
+    return guarded
+
+
 class Machine(BaseMachine):
     """
     Operates the GF Hardware
@@ -810,13 +832,15 @@ class Machine(BaseMachine):
                 lost_since = None
             elif lost_since is None:
                 lost_since = monotonic()
-            if v is None and monotonic() - lost_since >= lost_grace_s:
+            # The cancel is read first: a clean verdict read in the same pass
+            # does not pass a print the service has withdrawn.
+            if self._running_action_cancelled:
+                abort = 'canceled'
+            elif v is None and monotonic() - lost_since >= lost_grace_s:
                 abort = 'cooling verdict lost'
             elif (v is not None and not v.get('hold', True) and v.get('fire_ok')
                     and v.get('armed')):
                 break
-            elif self._running_action_cancelled:
-                abort = 'canceled'
             elif v is not None and self._ack_waits(v):
                 abort = 'a fault waits for its Acknowledge on the control panel'
             else:
@@ -1378,11 +1402,21 @@ class Machine(BaseMachine):
             try:
                 self._feed_and_run(msg, source, lid_gated)
             finally:
-                # On every way out, the cancel paths included. A job longer
-                # than the ring leaves its feeder parked on a full ring with
-                # the rest of the print in hand; left alive, it would refill
-                # the ring the park clears, and the park would play the
-                # print's path.
+                # On every way out, the cancel paths and an exception
+                # included, the latch is locked and the session disarmed
+                # first: a cancel that lands where no check of the job reads
+                # it (the warm-up's last slice, a warm-up of 0) skips the
+                # run and the job end's lock and disarm. Neither waits on
+                # the feeder's join below. Each runs whatever the other did,
+                # and neither hides an exception on its way out.
+                self._safe_steps('job end', (
+                    ('lock the laser latch', self._latch_lock),
+                    ('disarm the cooling engine', lambda: cooling_svc.set_armed(False)),
+                ))
+                # A job longer than the ring leaves its feeder parked on a
+                # full ring with the rest of the print in hand; left alive,
+                # it would refill the ring the park clears, and the park
+                # would play the print's path.
                 self._stop_feeder()
 
         # Cool down for prints. A captured print never armed and never
@@ -1835,7 +1869,11 @@ class Machine(BaseMachine):
         was; still short, refused, or longer than the history, it leaves no
         safe lead. A history shorter than the lead or a refused backtrack
         gets one more read of the history and one more ask; a second, or a
-        step rate or ramp that cannot be read, leaves no safe lead.
+        step rate or ramp that cannot be read, leaves no safe lead. So does
+        a backward run that ended short of what it asked for (a stop another
+        writer made under it) or whose end, or whose start, cannot be read:
+        the lead would be sized for ground the run did not cover
+        (_short_backward_run).
         """
         try:
             step_freq, ramp_rate = cnc.step_freq, cnc.ramp_rate
@@ -1849,6 +1887,11 @@ class Machine(BaseMachine):
                          'can be sized', step_freq, ramp_rate)
             return True, None
         stop_at = self._played()
+        if stop_at is None:
+            # Where the job stopped cannot be read: no backward run could be
+            # confirmed whole (_short_backward_run), so none is asked for.
+            logger.error('the play position cannot be read; the job cannot resume')
+            return True, None
         want = backtrack
         for _ in range(2):
             try:
@@ -1864,8 +1907,7 @@ class Machine(BaseMachine):
             # run has ended): size the retrace to hold the lead that window
             # needs, with the overlap.
             for _ in range(3):
-                need = self._lead_bytes(None if stop_at is None else stop_at - retraced,
-                                        lead_min)
+                need = self._lead_bytes(stop_at - retraced, lead_min)
                 if need + overlap <= retraced or retraced >= budget:
                     break
                 retraced = min(need + overlap, budget)
@@ -1890,9 +1932,11 @@ class Machine(BaseMachine):
             # run's deceleration ended. The beam comes back on no later than
             # where a lead of everything retraced from there would end.
             played = self._played()
+            if self._short_backward_run(played, stop_at - retraced):
+                return True, None
             need = self._lead_bytes(played, lead_min)
             room = retraced
-            if need > room and played is not None:
+            if need > room:
                 # The window needs more than was retraced: one more backward
                 # run, dark as every backward run is, for the shortfall and
                 # the overlap. The point the beam comes back on by stays
@@ -1916,9 +1960,10 @@ class Machine(BaseMachine):
                         if not self._wait_kernel_idle():
                             return False, None
                         further = self._played()
-                        if further is not None:
-                            room += played - further
-                            need = self._lead_bytes(further, lead_min)
+                        if self._short_backward_run(further, played - extra):
+                            return True, None
+                        room += played - further
+                        need = self._lead_bytes(further, lead_min)
             if need > room:
                 logger.error('the resume needs a %d-byte lead and %d were retraced; '
                              'the job cannot resume', need, room)
@@ -1945,6 +1990,25 @@ class Machine(BaseMachine):
                 behind -= 1 << 32
             played = counted - behind
         return played
+
+    def _short_backward_run(self, ended, bound) -> bool:
+        """Whether a backward run failed to retrace what it asked for: it
+        ended short of ``bound`` (the payload offset its waypoint is at; a
+        whole run ends there or past it, by its deceleration), or where it
+        ended cannot be read. A run ended short was stopped by another
+        writer (an init script's stop, which locks the latch too): the job
+        does not resume, is not unlocked for a press, and no park follows
+        it, as after any stop this client did not make. True when the
+        retrace failed: the caller cancels the job there."""
+        if ended is None:
+            logger.error('where the backward run ended cannot be read; the job cannot resume')
+            return True
+        if ended > bound:
+            logger.error('the backward run ended %d bytes short of its waypoint: it was '
+                         'stopped from outside, and the job cannot resume', ended - bound)
+            self._ended_outside = True
+            return True
+        return False
 
     def _lead_bytes(self, start, ticks: int) -> int:
         """Payload bytes a laser-off lead from offset ``start`` must count to
@@ -2037,6 +2101,7 @@ class Machine(BaseMachine):
             sleep(.01)
         return False
 
+    @_locks_and_stops_on_raise
     def _run_loop(self, park: bool = False, lid_gated: bool = True,
                   pausable: bool = False, progress: '_JobProgress' = None,
                   lit: bool = False) -> bool:
@@ -2106,12 +2171,23 @@ class Machine(BaseMachine):
             # that opened and closed after it set the latch again, and so
             # does a lock no flag here recorded). Otherwise the run does not
             # start. The caller has asked for a new press when only the
-            # button latch stood in the way (_press_reaches_the_laser).
+            # button latch stood in the way (_press_reaches_the_laser). The
+            # lid and the interlock loop are read here too, as levels and as
+            # the openings counted since the press: with no warm-up between
+            # the press and the run, nothing else has read them.
             why = self._first_fire_refusal(cooling_svc.verdict())
-            if not self._press_live or why is not None or not self._button_latch_clear('the run'):
+            enclosure = None
+            if lid_gated:
+                edge = self._take_enclosure_edge()
+                enclosure = self._enclosure_open(self._sw_thread.all_switches())
+                if enclosure is None and edge:
+                    enclosure = 'lid opened'    # opened and closed again since the press
+            if (not self._press_live or why is not None or enclosure is not None
+                    or not self._button_latch_clear('the run')):
                 logger.error('the run does not start: %s - relocking the laser',
                              'no press was taken with the laser unlocked' if not self._press_live
                              else 'the cooling verdict does not permit fire (%s)' % why if why
+                             else enclosure if enclosure
                              else "the press did not clear the laser's button latch")
                 self._latch_lock()
                 cooling_svc.set_armed(False)
