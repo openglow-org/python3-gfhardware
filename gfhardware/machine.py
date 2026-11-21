@@ -28,12 +28,13 @@ from gfutilities.device.settings import MACHINE_SETTINGS, update_settings
 from gfhardware import id
 from gfhardware._common import *
 from gfhardware.cnc import *
+from gfhardware.cnc import X_HOLD_CURRENT, Y_HOLD_CURRENT
 from gfhardware.cooling import *
 from gfhardware.feeder import CHUNK as FEED_CHUNK, PulseFeeder
 from gfhardware.coolsvc import cooling_svc, limits_from_header, LIMIT_TAGS, INERT_LIMIT_TAGS
 from gfhardware.leds import *
 from gfhardware.switches import *
-from gfhardware.z_axis import ZAxis
+from gfhardware.z_axis import LensStopped, ZAxis
 
 from gfhardware import cam
 
@@ -137,10 +138,12 @@ ENGINE_STOP_VERDICTS = ('FIRE', 'CRASH')
 SHUTDOWN_ACTION_JOIN_S = 3.0
 SHUTDOWN_FEEDER_JOIN_S = 1.0
 CLEANUP_IDLE_WAIT_S = 1.0
-# The X and Y hold currents the cleanup writes where the job's header gives
-# none: the values the factory holds at.
-X_HOLD_CURRENT = 33
-Y_HOLD_CURRENT = 5
+# The park's machine tick. The park's program is counted in ticks (its steps
+# spaced 55 down to 5 ticks), so its speed and its acceleration follow the
+# tick in force: at the 10 kHz tick it is written for, it cruises at about
+# 31 mm/s; at a 28160 Hz print's it would cruise near 88 mm/s with about
+# eight times the acceleration. It runs at this tick whatever the print's.
+PARK_STEP_FREQ = 10000
 
 # The shared machine config: the same trivial "key = value" file the
 # GRBL controller and forgectrl read, so both controller modes honor
@@ -970,7 +973,9 @@ class Machine(BaseMachine):
         # Header values come from the service and go straight to motion
         # hardware (step frequency, stepper currents, microstep/decay
         # modes, fan duties): clamp each to its declared bounds before
-        # applying.
+        # applying. The tick and the X and Y currents never reach here
+        # outside the band every captured header falls in: the download
+        # refuses the job (gfutilities check_puls_header).
         for key, setting in MACHINE_SETTINGS.items():
             val = header.get(key, None)
             if val is not None:
@@ -1061,9 +1066,14 @@ class Machine(BaseMachine):
         )
 
     def _hunt(self, msg: dict) -> None:
-        # A hunt is lens travel plus the service's XY hunt pattern; the
-        # lid does not gate it (the factory runs a hunt with the lid open,
-        # and the beam is blocked in hardware regardless).
+        # A hunt references the lens on the hall sensor, plays the service's
+        # hunt stream, and steps the configured home offset. Every captured
+        # hunt stream moves the lens alone, and a stream that moves the lens
+        # alone is not gated on the lid (the factory hunts with the lid open);
+        # one that moves X or Y is, and one that carries a FIRE byte is
+        # refused (_hunt_gate). The lens moves only once the start check has
+        # passed, and none follows a hunt that was refused or canceled; a
+        # cancel or a shutdown ends a lens move at its next step.
         if get_cfg('HOMING.HUNT_ACK_ONLY'):
             # A GRBL homing session borrows the service for its camera
             # homing only: the hunt is answered as done and nothing moves.
@@ -1072,15 +1082,30 @@ class Machine(BaseMachine):
             logger.info('hunt acknowledged without motion: the GRBL homing takes '
                         'its own lens reference')
             return
-        ZAxis.home()
+        if not self._safe_to_move(lid_gated=False):
+            self._running_action_cancelled = True
+            return
+        try:
+            ZAxis.home(stop=self._action_stopping)
+        except LensStopped:
+            logger.warning('hunt: the lens reference was stopped')
+            self._running_action_cancelled = True
+            return
         self._motion(msg, lid_gated=False)
         home_offset = int(get_cfg('MOTION.Z_HOME_OFFSET') or 0)
-        if home_offset != 0:
+        if home_offset != 0 and not self._action_stopping():
             logger.debug('moving z to home offset %s half steps' % home_offset)
             offset_dir = Dir.Pos if home_offset > 0 else Dir.Neg
+            # The offset is in half-steps, whatever mode the hunt's header
+            # left the driver in.
+            ZAxis.set_mode(Microstep.HALF)
             ZAxis.set_current(ZCur.HIGH)
             try:
-                for _ in range(abs(home_offset)):
+                for done in range(abs(home_offset)):
+                    if self._action_stopping():
+                        logger.warning('hunt: the home offset was stopped after %d half-steps',
+                                       done)
+                        break
                     ZAxis.step(offset_dir)
             finally:
                 ZAxis.set_current(ZCur.LOW)
@@ -1360,7 +1385,8 @@ class Machine(BaseMachine):
                                               PULSE_WARN_BYTES))),
             reject_bytes=max(0, int(_conf_float('pulse_reject_threshold_bytes',
                                                 PULSE_REJECT_BYTES))),
-            should_stop=lambda: self._running_action_cancelled or self._shutting_down)
+            should_stop=self._action_stopping,
+            print_job=msg['action_type'] == 'print')
         if not stats:
             # Rejected before anything reached the ring (bad magic, a short
             # or unusable header, or more body than this machine will hold;
@@ -1372,6 +1398,11 @@ class Machine(BaseMachine):
         self._motion_stats = stats
         logger.info('motion header: %s' % self._motion_stats['header_data'])
         self._log_header_gaps(self._motion_stats['header_data'])
+        if msg['action_type'] == 'hunt':
+            lid_gated = self._hunt_gate(source)
+            if lid_gated is None:
+                self._running_action_cancelled = True
+                return
         # The job's limits go to the cooling engine with every report
         # from here to the end of the job; the engine applies each only
         # where it is stricter than its own.
@@ -1439,13 +1470,46 @@ class Machine(BaseMachine):
         logger.info('start idle')
         cnc.set_motor_lock('8')
         ZAxis.set_current(ZCur.LOW)
-        self._config_from_pulse('idle', self._motion_stats['header_data'])
+        # The hold currents are the header's, or the factory's where it gives
+        # none, as the cleanup's: a job's normal end leaves no run current.
+        header = self._motion_stats['header_data']
+        self._config_from_pulse('idle', dict(header, XShc=header.get('XShc', X_HOLD_CURRENT),
+                                             YShc=header.get('YShc', Y_HOLD_CURRENT)))
         self._run_currents = False
         cooling_svc.set_mode('idle')
         cooling_svc.clear_profile()
         cooling_svc.clear_limits()
         pos = cnc.position
         logger.info('end positions (%s, %s, %s)' % (pos.x.steps, pos.y.steps, pos.z.steps))
+
+    def _action_stopping(self) -> bool:
+        """The action is canceled, or the process is going down."""
+        return self._running_action_cancelled or self._shutting_down
+
+    def _hunt_gate(self, source) -> Union[bool, None]:
+        """What a hunt may play, read from its whole stream before a byte
+        of it reaches the ring: True when it moves X or Y (the hunt is then
+        gated on the lid and the interlock loop, from now to its end, as a
+        motion is), False when it moves the lens alone (not gated: the
+        factory hunts with the lid open), None when it is refused: a FIRE
+        byte anywhere in it, X or Y steps with the enclosure open, or a
+        stop that came during the scan."""
+        scan = source.scan(should_stop=self._action_stopping)
+        if scan is None:
+            logger.info('hunt: stopped while its stream was read')
+            return None
+        if scan.fire_at is not None:
+            logger.error('refusing the hunt: laser fire at payload byte %d', scan.fire_at)
+            return None
+        if not scan.xy_steps:
+            return False
+        reason = self._enclosure_open(self._sw_thread.all_switches())
+        if reason is not None:
+            logger.warning('refusing the hunt: it moves X or Y (%d steps) and the %s',
+                           scan.xy_steps, reason.replace(' opened', ' is open'))
+            return None
+        logger.info('hunt moves X or Y (%d steps): gated on the lid', scan.xy_steps)
+        return True
 
     def motion(self, msg: dict) -> None:
         """A motion or print action, with the header capture's file written
@@ -1718,6 +1782,13 @@ class Machine(BaseMachine):
         if pos.x.steps == 0 and pos.y.steps == 0:
             logger.info('return home: already at the job start')
             send_wss_event(self._q_msg_tx, self.running_action_id, 'print:return_to_home:succeeded')
+            return
+        try:
+            cnc.set_step_freq(PARK_STEP_FREQ)
+        except OSError as e:
+            # The kernel refuses it only under a run. No success is
+            # reported; the service re-hunts.
+            logger.error('return home: the park tick not set (%s); not parking', e)
             return
         generate_linear_puls(pos.x.steps * -1, pos.y.steps * -1, pulse_dev)
         # The park is the print's last leg and reports under the print, as

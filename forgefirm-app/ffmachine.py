@@ -243,6 +243,13 @@ def acknowledge_hunts() -> None:
                 'after the session')
 
 
+# The most half-steps a lens park takes from the hall edge, either way: the
+# window the controller clamps the park to is narrower on every head, and
+# this is the 36-half-step travel ForgeFIRM takes for every head, with
+# leeway.
+PARK_MAX_HALF_STEPS = 40
+
+
 def park_lens(half_steps: int, stop=None) -> None:
     """After the runner's reference the lens sits on the hall sensor's
     rising edge. Move it `half_steps` (up positive) to the park height the
@@ -250,10 +257,17 @@ def park_lens(half_steps: int, stop=None) -> None:
     the motor at the hold current. The count comes from the controller
     (GFHOME_PARK_HALF_STEPS), clamped there to the window every head
     reaches without touching a stop; the lens never meets a stop here.
-    `stop`, when given, is read before every step: once it answers true
-    the park ends there with LensStopped, the motor rested all the same."""
+    A count past PARK_MAX_HALF_STEPS either way, which no controller sends,
+    is clamped to it. `stop`, when given, is read before every step: once
+    it answers true the park ends there with LensStopped, the motor rested
+    all the same."""
     from gfhardware.z_axis import LensStopped, ZAxis
     from gfhardware._common import ZCur, Microstep, Dir
+    if abs(half_steps) > PARK_MAX_HALF_STEPS:
+        clamped = PARK_MAX_HALF_STEPS if half_steps > 0 else -PARK_MAX_HALF_STEPS
+        logger.warning('lens park: %+d half-steps is past the lens travel; clamped to %+d',
+                       half_steps, clamped)
+        half_steps = clamped
     if not half_steps:
         logger.info('lens park: none, the park height is the edge')
         return

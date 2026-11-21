@@ -17,10 +17,23 @@ class LensStopped(RuntimeError):
 
 
 class ZAxis(object):
-    # Full Z travel is a few dozen full steps; several times that bounds a
-    # homing sweep so a failed hall sensor cannot drive the lens carriage
-    # against its stop indefinitely.
-    MAX_HOME_STEPS = 200
+    # The lens travel ForgeFIRM takes for every head, in half-steps, whatever
+    # a head's own free travel: where the edge sits in the travel differs
+    # from head to head, so either leg may have to cross all of it.
+    TRAVEL_HALF_STEPS = 36
+    # Half-steps a leg may take past that travel. A leg down from the top
+    # stop crosses at most a head's stop-to-stop travel (the sensor lets go
+    # above the bottom stop), which can run two past the 36 (the bench
+    # reference counts 38), and a rotor that starts against a stop can lose
+    # up to two full steps: about 21 full steps on the bench reference. The
+    # 25 this gives covers any head up to a 44-half-step travel.
+    SWEEP_SLACK_HALF_STEPS = 14
+    # The most full steps either leg of the lens reference takes: the leg
+    # down, until the sensor lets go, starts anywhere over the sensor, which
+    # reads home from the edge up to the top stop; the leg up, to the edge,
+    # starts anywhere under it. A dead sensor ends the reference here, not at
+    # a stop many steps on.
+    SWEEP_BOUND_STEPS = -(-(TRAVEL_HALF_STEPS + SWEEP_SLACK_HALF_STEPS) // 2)
 
     @staticmethod
     def configure(enabled: bool = None, current: ZCur = ZCur.LOW, mode: Microstep = Microstep.HALF) -> None:
@@ -43,29 +56,23 @@ class ZAxis(object):
         write_file(SYSFS_GF_BASE + 'head/z_enable', '0')
 
     @staticmethod
-    def home(stop=None) -> list:
-        """The lens referenced on the hall sensor's edge. `stop`, when given,
-        is read before every step: once it answers true the move ends there
-        with LensStopped. Every way out rests the driver at its hold current
-        in half-step mode."""
-        logger.info('starting z homing cycle')
-        concurrence = []
-        z_pos = 0
-
+    def home(stop=None) -> None:
+        """The lens referenced on the hall sensor's rising edge, in full
+        steps at the drive current: down until the sensor lets go, then up
+        until it trips, the sequence forgectrl's reference uses. Each leg is
+        bounded by SWEEP_BOUND_STEPS, the same for every head; a leg past it
+        raises RuntimeError. `stop`, when given, is read before every step:
+        once it answers true the move ends there with LensStopped. Every way
+        out rests the driver at its hold current in half-step mode."""
+        bound = ZAxis.SWEEP_BOUND_STEPS
+        logger.info('starting z homing cycle (at most %d full steps a leg)', bound)
         ZAxis.configure(enabled=True, current=ZCur.HIGH, mode=Microstep.FULL)
         try:
-            ZAxis._step_until(False, stop)
-            ZAxis._step_until(True, stop)
-
-            while len(concurrence) < 5:
-                logger.info('pass: %s', len(concurrence) + 1)
-                z_pos = z_pos + (ZAxis._step_until(False, stop) * 2)
-                z_pos = z_pos + (ZAxis._step_until(True, stop) * 2)
-                concurrence.append(z_pos)
+            ZAxis._step_until(False, stop, bound)
+            ZAxis._step_until(True, stop, bound)
         finally:
             ZAxis.configure(current=ZCur.LOW, mode=Microstep.HALF)
-        logger.info('homing cycle complete: %s' % concurrence)
-        return concurrence
+        logger.info('homing cycle complete')
 
     @staticmethod
     def _home_sense() -> bool:
@@ -110,7 +117,8 @@ class ZAxis(object):
         sleep(step_delay)
 
     @staticmethod
-    def _step_until(at_home: bool, stop=None) -> int:
+    def _step_until(at_home: bool, stop, limit: int) -> int:
+        """Step until the sensor reads `at_home`, at most `limit` steps."""
         logger.info('starting z_step until at_home: %s' % at_home)
         step_count = 0
         step = 1 if at_home else -1
@@ -118,7 +126,7 @@ class ZAxis(object):
         while ZAxis._home_sense() is not at_home:
             if stop is not None and stop():
                 raise LensStopped('the lens move was stopped after %d steps' % abs(step_count))
-            if abs(step_count) >= ZAxis.MAX_HOME_STEPS:
+            if abs(step_count) >= limit:
                 raise RuntimeError(
                     'z home sense never reached %s after %d steps '
                     '(failed hall sensor?)' % (at_home, abs(step_count)))

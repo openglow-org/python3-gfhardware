@@ -93,6 +93,13 @@ class ParkTests(unittest.TestCase):
         self.assertEqual(CALLS[1:4], [('step', Dir.Neg)] * 3)
         self.assertEqual(len(CALLS), 5)
 
+    def test_a_count_past_the_lens_travel_is_clamped_to_40(self):
+        for asked, way in ((55, Dir.Pos), (-99, Dir.Neg)):
+            with self.subTest(asked):
+                del CALLS[:]
+                self.park(asked)
+                self.assertEqual([c for c in CALLS if c[0] == 'step'], [('step', way)] * 40)
+
     def test_a_zero_park_moves_nothing_and_touches_nothing(self):
         self.park(0)
         self.assertEqual(CALLS, [])

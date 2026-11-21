@@ -12,6 +12,17 @@ from gfhardware._common import *
 
 logger = logging.getLogger(LOGGER_NAME)
 
+# What the cloud client writes at its start, so that nothing the GRBL
+# controller left behind reaches a cloud job: the machine tick each job's
+# header then replaces, the stop and resume ramp (the kernel's own default,
+# 125000 Hz/s, the factory's at its 10 kHz tick; no header carries a ramp),
+# and the X and Y hold currents the factory idles at (the two axes' DAC
+# scales differ).
+STEP_FREQ = 10000
+RAMP_RATE = 125000
+X_HOLD_CURRENT = 33
+Y_HOLD_CURRENT = 5
+
 
 class _CNC(object):
     # Externally-held exclusive /dev/glowforge file object (the job's pulse
@@ -117,13 +128,14 @@ class _CNC(object):
             _CNC.disable()
         _CNC.set_ignored_faults(0)
         _CNC.clear_all()
-        _CNC.set_step_freq(10000)
+        _CNC.set_step_freq(STEP_FREQ)
+        _CNC.set_ramp_rate(RAMP_RATE)
         _CNC.set_x_mode(Microstep.M_8)
         _CNC.set_y_mode(Microstep.M_8)
         _CNC.set_x_decay(1)
         _CNC.set_y_decay(1)
-        _CNC.set_x_current(33)
-        _CNC.set_y_current(33)
+        _CNC.set_x_current(X_HOLD_CURRENT)
+        _CNC.set_y_current(Y_HOLD_CURRENT)
 
     @staticmethod
     def resume(steps: int):
@@ -151,6 +163,12 @@ class _CNC(object):
     def set_step_freq(val: Union[str, int]):
         logger.info(val)
         write_attr(SYSFS_GF_BASE + 'cnc/step_freq', val)
+
+    @staticmethod
+    def set_ramp_rate(val: Union[str, int]):
+        """The stop and resume ramp, in Hz/s (refused while a run plays)."""
+        logger.info(val)
+        write_attr(SYSFS_GF_BASE + 'cnc/ramp_rate', val)
 
     @staticmethod
     def set_x_current(val: Union[str, int]):

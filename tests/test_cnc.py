@@ -124,6 +124,22 @@ class KernelWrapperTests(SysfsCase):
                 cnc.reset()
             self.assertIs(os.path.exists(self.base + 'cnc/disable'), disables, fd)
 
+    def test_the_reset_writes_its_own_tick_ramp_and_hold_currents(self):
+        # Nothing the GRBL controller left (its x32 tick, its 500000 Hz/s
+        # ramp, its currents) reaches a cloud job: the start writes the
+        # kernel's default ramp and the factory's hold currents, X 33 and
+        # Y 5 on their own DAC scales.
+        for attr, left in (('cnc/step_freq', '112640'), ('cnc/ramp_rate', '500000'),
+                           ('pic/x_step_current', '135'), ('pic/y_step_current', '22')):
+            self.put(attr, left)
+        dev = tempfile.TemporaryFile()
+        self.addCleanup(dev.close)
+        with mock.patch.dict(os.environ, {'GF_PULSE_FD': str(dev.fileno())}):
+            cnc.reset()
+        self.assertEqual([self.got(a) for a in ('cnc/step_freq', 'cnc/ramp_rate',
+                                                'pic/x_step_current', 'pic/y_step_current')],
+                         ['10000', '125000', '33', '5'])
+
 
 class ThermalFallbackTests(SysfsCase):
 
@@ -144,23 +160,67 @@ class LensAxisTests(SysfsCase):
         self.addCleanup(setattr, z_mod, 'sleep', z_mod.sleep)
         z_mod.sleep = lambda s: None
 
-    def test_a_hall_sensor_that_never_answers_ends_the_sweep(self):
+    def _steps(self):
+        """Every lens step written, in order."""
         steps = []
         real_write = z_mod.write_file
 
         def write(attr, val, binary=False):
             if attr.endswith('cnc/z_step'):
                 steps.append(val)
-                if len(steps) > 5 * z_mod.ZAxis.MAX_HOME_STEPS:
+                if len(steps) > 500:
                     raise AssertionError('the sweep is not bounded')
             return real_write(attr, val, binary)
         self.addCleanup(setattr, z_mod, 'write_file', real_write)
         z_mod.write_file = write
-        self.put('head/hall_sensor', '1')                   # never home
-        with self.assertRaises(RuntimeError):
-            z_mod.ZAxis._step_until(True)
-        self.assertEqual(len(steps), z_mod.ZAxis.MAX_HOME_STEPS)
-        self.assertEqual(set(steps), {str(Dir.Pos.value)})
+        return steps
+
+    def test_a_dead_hall_sensor_ends_the_reference_at_its_bound_and_rests(self):
+        # Every head's legs are bounded alike: the 36-half-step travel plus
+        # 14 half-steps of slack, 25 full steps. A sensor that never reads
+        # home is stepped up to the bound, one stuck at home down to it; the
+        # driver rests at its hold current in half-step mode either way.
+        for hall, way in (('1', Dir.Pos), ('0', Dir.Neg)):
+            with self.subTest(hall=hall):
+                steps = self._steps()
+                self.put('head/hall_sensor', hall)
+                with self.assertRaises(RuntimeError):
+                    z_mod.ZAxis.home()
+                self.assertEqual(steps, [str(way.value)] * 25)
+                self.assertEqual((self.got('head/z_current'), self.got('head/z_mode')), ('1', '1'))
+
+    def test_a_healthy_reference_is_one_leg_down_and_one_up_to_the_edge(self):
+        # A model lens over the edge (0), whose sensor lets go a step under
+        # the edge going down: down until it lets go, then up until it trips
+        # (two): the lens ends on the edge, and nothing more is stepped. From
+        # two full steps over the edge the leg down is four steps; from 23
+        # over it, a lens resting at the top of the travel, it is 25, the
+        # bound itself, and the sensor read after that last step ends the
+        # leg. Every step is taken in full-step mode at the drive current
+        # ('0' and '0'): the bound counts full steps.
+        for start, down_steps in ((2, 4), (23, 25)):
+            with self.subTest(start=start):
+                steps = self._steps()
+                counting = z_mod.write_file
+                at = [start]
+                posture = set()
+
+                def write(attr, val, binary=False, at=at, counting=counting, posture=posture):
+                    if attr.endswith('cnc/z_step'):
+                        at[0] += 1 if val == str(Dir.Pos.value) else -1
+                        posture.add((self.got('head/z_mode'), self.got('head/z_current')))
+                    counting(attr, val, binary)
+                z_mod.write_file = write
+
+                def hall(attr, binary=False, at=at, steps=steps):
+                    down = steps[-1:] == [str(Dir.Neg.value)]
+                    return '0' if at[0] >= 0 or (down and at[0] == -1) else '1'
+                self.addCleanup(setattr, z_mod, 'read_file', z_mod.read_file)
+                z_mod.read_file = hall
+                z_mod.ZAxis.home()
+                self.assertEqual(steps, [str(Dir.Neg.value)] * down_steps + [str(Dir.Pos.value)] * 2)
+                self.assertEqual(at[0], 0)
+                self.assertEqual(posture, {('0', '0')})
 
     def test_the_lens_mode_is_full_or_half_step_only(self):
         z_mod.ZAxis.set_mode(1)

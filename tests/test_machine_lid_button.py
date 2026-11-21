@@ -579,6 +579,7 @@ def _install_fakes():
     is imported (it star-imports them at module load)."""
     cnc_mod = types.ModuleType('gfhardware.cnc')
     cnc_mod.cnc = FakeCNC()
+    cnc_mod.X_HOLD_CURRENT, cnc_mod.Y_HOLD_CURRENT = 33, 5
     cnc_mod.__all__ = ['cnc']
 
     sw_mod = types.ModuleType('gfhardware.switches')
@@ -639,14 +640,31 @@ def _install_fakes():
 
     z_mod = types.ModuleType('gfhardware.z_axis')
 
+    class LensStopped(RuntimeError):
+        pass
+    z_mod.LensStopped = LensStopped
+
     class ZAxis:
         homed = 0
+        # The last reference's stop, and the steps and lens modes since a
+        # case cleared them, in order.
+        home_args = None
+        moves = []
+        home_raises = None          # what the next reference raises (None: nothing)
 
         @staticmethod
-        def home(): ZAxis.homed += 1
+        def home(stop=None):
+            ZAxis.homed += 1
+            ZAxis.home_args = stop
+            if ZAxis.home_raises is not None:
+                raised, ZAxis.home_raises = ZAxis.home_raises, None
+                raise raised
 
         @staticmethod
-        def step(d): pass
+        def step(d): ZAxis.moves.append(('step', d))
+
+        @staticmethod
+        def set_mode(mode): ZAxis.moves.append(('mode', mode))
 
         @staticmethod
         def set_mode_from_puls(v): pass
@@ -1617,6 +1635,72 @@ class StartGateTests(unittest.TestCase):
         self.assertNotIn(('run', 1), CNC.writes)
         self.assertNotIn(('motor_lock', '0'), CNC.writes)
 
+    def _hunt_with_offset(self, motion=lambda msg, lid_gated: None, step=None):
+        """A hunt with a home offset of 3 half-steps, its motion stood in
+        for; returns the lens's reference count before it."""
+        Z = machine_mod.ZAxis
+        self.addCleanup(set_cfg, 'MOTION.Z_HOME_OFFSET', None)
+        set_cfg('MOTION.Z_HOME_OFFSET', 3)
+        del Z.moves[:]
+        homed, Z.home_args = Z.homed, None
+        self.m._motion = motion
+        if step is not None:
+            self.addCleanup(setattr, Z, 'step', Z.step)
+            Z.step = step
+        self.m._hunt({'id': 42, 'action_type': 'hunt', 'motion_url': 'x'})
+        return homed
+
+    def test_a_hunt_moves_the_lens_only_past_its_start_check_and_never_after_a_cancel(self):
+        # A start check that refuses (a dead coolant sensor) moves the lens
+        # not at all.
+        self.addCleanup(setattr, machine_mod.temp_sensor.water_2, 'C', machine_mod.temp_sensor.water_2.C)
+        machine_mod.temp_sensor.water_2.C = -273.15
+        homed = self._hunt_with_offset()
+        self.assertEqual((machine_mod.ZAxis.homed, machine_mod.ZAxis.moves), (homed, []))
+        self.assertTrue(self.m._running_action_cancelled)
+        # Past the check, the reference reads the cancel before every step;
+        # a hunt whose motion was canceled (or refused) steps no offset
+        # after it.
+        machine_mod.temp_sensor.water_2.C = 20.0
+        self.m._running_action_cancelled = False
+        homed = self._hunt_with_offset(
+            motion=lambda msg, lid_gated: setattr(self.m, '_running_action_cancelled', True))
+        stop = machine_mod.ZAxis.home_args
+        self.assertEqual(machine_mod.ZAxis.homed, homed + 1)
+        self.assertTrue(stop())
+        self.assertEqual(machine_mod.ZAxis.moves, [])
+        # The start check does not read the lid: a lens-only hunt with the
+        # lid open references the lens and steps its offset.
+        SW.word[InputSwitch.SW_DOORS] = False
+        self.m._running_action_cancelled = False
+        homed = self._hunt_with_offset()
+        self.assertEqual(machine_mod.ZAxis.homed, homed + 1)
+        self.assertFalse(self.m._running_action_cancelled)
+        self.assertEqual(len(machine_mod.ZAxis.moves), 4)
+        # A reference its stop ended is a canceled hunt: no motion, no offset.
+        SW.word[InputSwitch.SW_DOORS] = True
+        machine_mod.ZAxis.home_raises = machine_mod.LensStopped('stopped')
+        motions = []
+        self._hunt_with_offset(motion=lambda msg, lid_gated: motions.append(msg))
+        self.assertTrue(self.m._running_action_cancelled)
+        self.assertEqual((motions, machine_mod.ZAxis.moves), ([], []))
+
+    def test_the_home_offset_is_in_half_steps_and_ends_on_a_cancel(self):
+        # The hunt's header leaves the lens in full-step mode: the offset
+        # sets half-step first. A cancel ends it at its next step.
+        Z = machine_mod.ZAxis
+        self._hunt_with_offset()
+        self.assertEqual(Z.moves, [('mode', machine_mod.Microstep.HALF)]
+                         + [('step', machine_mod.Dir.Pos)] * 3)
+        step = Z.step
+
+        def canceling(d):
+            step(d)
+            self.m._running_action_cancelled = True
+        self._hunt_with_offset(step=canceling)
+        self.assertEqual(Z.moves, [('mode', machine_mod.Microstep.HALF),
+                                   ('step', machine_mod.Dir.Pos)])
+
     def test_hunt_start_gate_ignores_the_lid(self):
         SW.word[InputSwitch.SW_DOORS] = False
         self.assertTrue(self.m._safe_to_move(lid_gated=False))
@@ -1886,6 +1970,28 @@ class ReturnHomeTests(unittest.TestCase):
         self.assertLess(w.index(('clear_pulse', 1)), w.index(('run', 1)))
         self.assertEqual(self.parks, [(-500, -300)])
         self.assertEqual(job_events(), ['print:return_to_home:succeeded'])
+
+    def test_a_park_after_a_28160_hz_print_runs_at_10_khz(self):
+        # The park's program is counted in ticks: written at the print's
+        # 28160 Hz it would cruise near 88 mm/s. It is written and run at
+        # 10 kHz; a tick the kernel refuses parks nothing and claims no
+        # success.
+        CNC._step_freq = 28160
+        CNC.xy_steps = (500, 300)
+        CNC.run_reads = 3
+        machine_mod.generate_linear_puls = lambda x, y, dev: self.parks.append((x, y, CNC.step_freq))
+        self.m._return_home(None)
+        self.assertEqual(self.parks, [(-500, -300, 10000)])
+        self.assertEqual(job_events(), ['print:return_to_home:succeeded'])
+        self.setUp()
+        CNC._step_freq = 28160
+        CNC.xy_steps = (500, 300)
+        CNC.run_reads = 3
+        self.addCleanup(vars(CNC).pop, 'set_step_freq', None)
+        CNC.set_step_freq = mock.Mock(side_effect=OSError(errno.EBUSY, 'EBUSY'))
+        self.m._return_home(None)
+        self.assertEqual((self.parks, job_events()), ([], []))
+        self.assertNotIn(('run', 1), CNC.writes)
 
     def test_a_dead_coolant_sensor_does_not_stop_the_park(self):
         # The start's sensor check is the start's: a print whose coolant
@@ -2201,6 +2307,18 @@ class JobLifecycleTests(unittest.TestCase):
         self.assertAlmostEqual(sum(self.slept),
                                machine_mod.WARM_UP_DEFAULT_S + machine_mod.COOL_DOWN_DEFAULT_S)
         self.assertTrue(all(s <= machine_mod.DWELL_SLICE_S + 1e-9 for s in self.slept))
+
+    def test_a_header_value_past_its_bound_is_clamped_to_it(self):
+        # The download refuses a tick or an X or Y current outside the
+        # captured band (gfutilities); what does reach the hardware is held
+        # to each setting's own bounds either way.
+        for header, want in (({'STfr': 0}, ('step_freq', 1000)),
+                             ({'STfr': 10 ** 9}, ('step_freq', 200000)),
+                             ({'XSrc': 5000}, ('x_current', 1023))):
+            with self.subTest(header):
+                del CNC.writes[:]
+                self.m._config_from_pulse('run', header)
+                self.assertEqual(CNC.writes, [want])
 
     def test_a_shutdown_ends_the_cool_down_at_its_next_slice(self):
         def sleep(s):
@@ -2635,9 +2753,26 @@ class FeederExitTests(unittest.TestCase):
     class Source:
         body_size = 0
         program_size = 5000
+        # What a scan of the whole stream finds: the first FIRE byte's
+        # offset and the X and Y steps (the library's PayloadScan).
+        found = types.SimpleNamespace(fire_at=None, xy_steps=0)
 
         def read(self, n):
             return b''
+
+        # The stop each scan was given (scans), and a cancel that lands
+        # while the stream is read (cancel_during: the case's machine).
+        scans = None
+        cancel_during = None
+
+        def scan(self, should_stop=None):
+            if self.scans is not None:
+                self.scans.append(should_stop)
+            if self.cancel_during is not None:
+                self.cancel_during._running_action_cancelled = True
+            if should_stop is not None and should_stop():
+                return None
+            return self.found
 
     class JobFeeder(FakeFeeder):
         """Records its stop among the cnc writes, as the order against the
@@ -2683,6 +2818,10 @@ class FeederExitTests(unittest.TestCase):
         self.long_job = True
         self.feed_completes = False
         self.declare_error = None
+        self.found = self.Source.found
+        self.scans = []
+        self.cancel_during = None
+        self.header = {'STfr': 10000}
         self._fetch = machine_mod.fetch_motion
         self._feeder_cls = machine_mod.PulseFeeder
         self._sleep = machine_mod.sleep
@@ -2696,7 +2835,11 @@ class FeederExitTests(unittest.TestCase):
             # what the download was told to ask.
             self.download_calls.append((args, kwargs))
             self.downloads.append((len(CNC.writes), kwargs.get('should_stop')))
-            return {'header_data': {'STfr': 10000}}, self.Source()
+            source = self.Source()
+            source.found = self.found
+            source.scans = self.scans
+            source.cancel_during = self.cancel_during
+            return {'header_data': dict(self.header)}, source
         machine_mod.fetch_motion = fetch
         machine_mod.PulseFeeder = self._make_feeder
         machine_mod.sleep = lambda s: None
@@ -2862,6 +3005,74 @@ class FeederExitTests(unittest.TestCase):
                 self.m._running_action_cancelled = False
                 self.m._motion_locked({'id': 42, 'action_type': action, 'motion_url': 'x'}, None)
                 self.assertIs(self.fire_allowed, allowed)
+                # The download checks a print's header as a print's: it must
+                # carry its motor currents.
+                self.assertIs(self.download_calls[-1][1].get('print_job'), allowed)
+
+    def _hunt(self, found):
+        """A hunt whose stream a scan finds ``found`` in (fire_at,
+        xy_steps); returns the lid gating its run was given, or None when
+        it did not run."""
+        self.found = types.SimpleNamespace(fire_at=found[0], xy_steps=found[1])
+        CNC.__init__()
+        CNC.xy_steps = (0, 0)
+        CNC.run_reads = 3
+        self.feeder = None
+        self.m._running_action_cancelled = False
+        gated = []
+        run_loop = self.m._run_loop
+        self.m._run_loop = lambda **kw: (gated.append(kw['lid_gated']), run_loop(**kw))[1]
+        try:
+            self.m._motion_locked({'id': 42, 'action_type': 'hunt', 'motion_url': 'x'}, None)
+        finally:
+            del self.m._run_loop
+        return gated[0] if gated else None
+
+    def test_a_hunt_with_a_fire_byte_is_refused_before_anything_plays(self):
+        # Wherever the FIRE byte is, its first byte included.
+        for fire_at in (7, 0):
+            with self.subTest(fire_at=fire_at):
+                self.assertIsNone(self._hunt((fire_at, 0)))
+                self.assertTrue(self.m._running_action_cancelled)
+                self.assertIsNone(self.feeder, 'the hunt reached the feeder')
+                self.assertNotIn(('motor_lock', '0'), CNC.writes)
+                self.assertNotIn(('run', 1), CNC.writes)
+
+    def test_a_run_current_without_its_hold_current_ends_at_the_hold_pair(self):
+        # A motion whose header gives X and Y run currents and no hold
+        # currents: the job's end rests X and Y at the factory's hold values.
+        self.header = {'STfr': 10000, 'XSrc': 135, 'YSrc': 22}
+        CNC.xy_steps = (0, 0)
+        CNC.run_reads = 3
+        self.m._motion_locked({'id': 42, 'action_type': 'motion', 'motion_url': 'x'}, None)
+        currents = [w for w in CNC.writes if w[0] in ('x_current', 'y_current')]
+        self.assertEqual(currents[-2:], [('x_current', 33), ('y_current', 5)])
+
+    def test_a_cancel_while_the_hunt_stream_is_read_refuses_it(self):
+        # The scan is given the action's stop, and a scan the stop ended is a
+        # refused hunt, not a lens-only one: no feeder, the lens left locked.
+        self.cancel_during = self.m
+        self.assertIsNone(self._hunt((None, 0)))
+        self.assertEqual(len(self.scans), 1)
+        self.assertTrue(callable(self.scans[0]) and self.scans[0]())
+        self.assertIsNone(self.feeder, 'the hunt reached the feeder')
+        self.assertNotIn(('motor_lock', '0'), CNC.writes)
+
+    def test_a_hunt_that_moves_x_or_y_is_gated_on_the_lid(self):
+        # Lens steps alone play with the lid open, as the factory's hunts
+        # do. X or Y steps with the lid open, a single one included, are
+        # refused before the ring; with it closed they run gated on it, as a
+        # motion does.
+        SW.word[InputSwitch.SW_DOORS] = False
+        self.assertIs(self._hunt((None, 0)), False)
+        self.assertIn(('run', 1), CNC.writes)
+        self.assertIsNone(self._hunt((None, 1)))
+        self.assertTrue(self.m._running_action_cancelled)
+        self.assertIsNone(self.feeder, 'the hunt reached the feeder')
+        self.assertNotIn(('run', 1), CNC.writes)
+        SW.word[InputSwitch.SW_DOORS] = True
+        self.assertIs(self._hunt((None, 5)), True)
+        self.assertIn(('run', 1), CNC.writes)
 
     def test_a_fault_waiting_for_its_acknowledge_refuses_the_print_before_the_button(self):
         CNC.xy_steps = (0, 0)
@@ -3793,8 +4004,9 @@ class FeederExitTests(unittest.TestCase):
         self._assert_feeder_stopped_before_the_park()
         self.assertIn('print:return_to_home:succeeded', job_events())
         # The idle configuration ran: the cleanup has no run currents to rest.
+        before = len(CNC.writes)
         self.m._action_cleanup()
-        self.assertFalse([c for c in CNC.writes if c[0] in ('x_current', 'y_current')])
+        self.assertFalse([c for c in CNC.writes[before:] if c[0] in ('x_current', 'y_current')])
 
 
 class KernelFaultTests(unittest.TestCase):

@@ -143,8 +143,7 @@ class FinishTests(unittest.TestCase):
         """The real lens axis over a model lens: the hall sensor reads the
         edge from 3 steps up, a z_step write moves the lens one step ('1'
         up), and SIGTERM lands in the delay of step `stop_after`. A whole
-        reference is 13 steps: 3 up to the edge, then five passes of one
-        step off it and one back."""
+        reference is 3 steps up to the edge."""
         patch, z = real_lens_modules()
         self.writes, at = [], [0]
 
@@ -167,13 +166,13 @@ class FinishTests(unittest.TestCase):
         return sum(1 for attr, _ in self.writes if attr == 'z_step')
 
     def test_a_sigterm_during_the_reference_stops_the_lens_and_skips_the_park(self):
-        # SIGTERM after the sixth step, in the second pass: the next step
+        # SIGTERM after the second step, short of the edge: the next step
         # never comes, the driver rests at its hold current in half-step
         # mode, and the park is not called.
-        with self.real_lens(stop_after=6):
+        with self.real_lens(stop_after=2):
             rc = gfhome.finish(self.machine, self.ws, 0)
         self.assertEqual(rc, 2)
-        self.assertEqual(self.steps(), 6)
+        self.assertEqual(self.steps(), 2)
         self.assertEqual(self.writes[-2:], [('z_current', '1'), ('z_mode', '1')])
         self.assertEqual(self.parks, [])
         self.assertEqual(ORDER, ['stop', 'socket'])
@@ -182,11 +181,11 @@ class FinishTests(unittest.TestCase):
         # The real park of 5 half-steps after the whole reference: SIGTERM
         # after its second step ends it there, the driver rested.
         gfhome.ffmachine.park_lens = self._park
-        with self.real_lens(stop_after=15), \
+        with self.real_lens(stop_after=5), \
                 mock.patch.dict(os.environ, {'GFHOME_PARK_HALF_STEPS': '5'}):
             rc = gfhome.finish(self.machine, self.ws, 0)
         self.assertEqual(rc, 2)
-        self.assertEqual(self.steps(), 15)
+        self.assertEqual(self.steps(), 5)
         self.assertEqual(self.writes[-2:], [('z_current', '1'), ('z_mode', '1')])
         self.assertEqual(ORDER, ['stop', 'socket'])
 
