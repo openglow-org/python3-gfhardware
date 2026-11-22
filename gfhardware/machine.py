@@ -98,6 +98,10 @@ def _inherited_pulse_dev():
 # not a state a job can be left in. The forgefirm.conf key
 # cloud_hold_max_s overrides it (60 to 7200 s).
 HOLD_MAX_DEFAULT_S = 1800.0
+# The armed window's grace (laser_disarm_s), the GRBL controller's default:
+# how long a print paused or re-armed may wait for its press with the laser
+# unlocked and the session armed before it is locked and disarmed.
+DISARM_DEFAULT_S = 60.0
 # How long the cooling verdict may be missing, once the button wait has
 # handed back over it, before it is lost and the print canceled: the
 # engine publishes every second and a verdict is stale at 2 s, so this
@@ -123,14 +127,18 @@ HOLD_FAULTS = {
     'FLAME': 'lid_ir_1st_quartile_alert',
     'FIRE': 'lid_ir_1st_quartile_alert',
     'CRITICAL': 'interior_temp_alert',
+    # An unreadable or shorted coolant sensor: the factory's own fault for
+    # the coolant hardware.
+    'SENSOR': 'coolant_hardware_fault',
 }
 # An airflow hold's reason names the fan. intake_2 before the plain intake.
 AIRFLOW_FAULTS = (('exhaust', 'exhaust_fan_alert'), ('air_assist', 'air_assist_alert'),
                   ('intake_2', 'intake_2_fan_alert'), ('intake', 'intake_1_fan_alert'))
-# The fail tiers whose stop the cooling engine makes itself (cnc/stop, the
-# latch, the controller ended and started again). A run that reads one of
-# them ends there: a stop of its own, no retrace, no resume and no park.
-ENGINE_STOP_VERDICTS = ('FIRE', 'CRASH')
+# The fail tiers whose stop the cooling engine makes itself: cnc/stop and
+# the latch on every one of them, and for FIRE and CRASH the controller
+# ended and started again too. A run that reads one of them ends there: a
+# stop of its own, no retrace, no resume and no park, the fault reported.
+ENGINE_STOP_VERDICTS = ('FIRE', 'CRASH', 'AIRFLOW', 'CRITICAL')
 
 # forgectrl kills a controller 5 s after its SIGTERM. A shutdown's waits
 # are bounded to end inside that: the running action's thread, the pulse
@@ -563,6 +571,17 @@ class Machine(BaseMachine):
         if not 60.0 <= max_s <= 7200.0:
             max_s = HOLD_MAX_DEFAULT_S
         return max_s
+
+    @staticmethod
+    def _disarm_s() -> float:
+        """The armed window's grace, shared with the GRBL controller: the
+        shared laser_disarm_s (default 60 s, 1 to 3600; a value outside that
+        falls back). A print that waits for a press with the laser unlocked
+        waits this long, then is locked and disarmed (_run_loop)."""
+        grace_s = _conf_float('laser_disarm_s', DISARM_DEFAULT_S)
+        if not (math.isfinite(grace_s) and 1.0 <= grace_s <= 3600.0):
+            grace_s = DISARM_DEFAULT_S
+        return grace_s
 
     @staticmethod
     def _hold_fault(v: dict):
@@ -1931,7 +1950,11 @@ class Machine(BaseMachine):
         power byte plays in the same tick as the step byte after it, so the
         lead holds that many ticks of step bytes (_lead_bytes). It must not
         pass what was retraced either: the beam would come back on past the
-        pause point and leave the cut unburned there. So the retrace is
+        pause point and leave the cut unburned there. The one exception is a
+        pause inside an earlier resume's lead, whose ground up to that lead's
+        end was cut before the earlier pause: the beam stays off up to there
+        (the run's _dark_to), and that ground is not cut a second time. So
+        the retrace is
         sized to hold that lead and the overlap, the lead is what was
         retraced less the overlap, lengthened to what the window the resume
         plays needs where it falls short. A window that needs more than was
@@ -2007,6 +2030,7 @@ class Machine(BaseMachine):
                 return True, None
             need = self._lead_bytes(played, lead_min)
             room = retraced
+            start = played
             if need > room:
                 # The window needs more than was retraced: one more backward
                 # run, dark as every backward run is, for the shortfall and
@@ -2035,11 +2059,24 @@ class Machine(BaseMachine):
                             return True, None
                         room += played - further
                         need = self._lead_bytes(further, lead_min)
+                        start = further
             if need > room:
                 logger.error('the resume needs a %d-byte lead and %d were retraced; '
                              'the job cannot resume', need, room)
                 return True, None
-            return True, max(room - overlap, need)
+            lead = max(room - overlap, need)
+            # A pause that landed inside an earlier resume's laser-off lead:
+            # the ground up to where that lead ended was cut before the
+            # earlier pause, so the beam stays off up to there again rather
+            # than cut it a second time. The lead may then pass the point
+            # this pause stopped at; all of that ground is cut already.
+            dark_to = getattr(self, '_dark_to', None)
+            if dark_to is not None and dark_to - start > lead:
+                logger.info('the pause landed inside the last resume\'s laser-off lead; '
+                            'the lead runs %d bytes, to where that one ended', dark_to - start)
+                lead = dark_to - start
+            self._resume_from = start
+            return True, lead
         logger.error('no backtrack the resume could lead out of was run; the job '
                      'cannot resume')
         return True, None
@@ -2108,6 +2145,12 @@ class Machine(BaseMachine):
         except OSError as e:
             logger.error('resume refused (%s); canceling', e)
             return False
+        # Where this lead ends: a pause that lands before it keeps the beam
+        # off up to here (_retrace).
+        start = getattr(self, '_resume_from', None)
+        if start is not None:
+            self._dark_to = start + lead
+        self._resume_from = None
         return True
 
     def _stopped_since_the_pass(self, what: str) -> bool:
@@ -2206,7 +2249,16 @@ class Machine(BaseMachine):
             (_retrace): the backtrack is lengthened to cover that where it
             falls short, and a pause in a program's first moments, whose
             history is shorter than that, cancels the job there. Lid/interlock/cancel while
-            paused cancel the job from where it stands.
+            paused cancel the job from where it stands. A pause, or a
+            re-armed hold, that waits for its press past laser_disarm_s is
+            locked and disarmed and stays paused: the first press re-arms
+            it, the second resumes.
+          - a print's latch is locked before the stop of a service cancel,
+            the lid, the interlock loop, a shutdown, a feed failure, a feed
+            stall's hold and the stall that cancels (a verdict hold and a
+            button pause lock it themselves): the kernel parks FIRE as each
+            stop's deceleration starts, and the latch is a second gate over
+            it; a feed-stall hold that recovers resumes lit on a new press.
           - a live feed that stops making progress for feed_stall_s while
             the ring has room for it, the job not held on the verdict: the
             same stop and retrace, held until the feed moves again, and
@@ -2222,6 +2274,9 @@ class Machine(BaseMachine):
         more when it ends, and on its own interval in between.
         """
         _ring_room_reset()
+        # No resume's laser-off lead is owed yet (_retrace).
+        self._dark_to = None
+        self._resume_from = None
         logger.info('starting run')
         logger.info('current state: %s' % cnc.state)
         # The pause keys are read before anything starts: a read that fails
@@ -2331,11 +2386,24 @@ class Machine(BaseMachine):
         hold_max_s = self._hold_max_s()
         # A held job whose press was spent by a lock: the latch unlocked
         # again, the button breathing, waiting for the press that lets it
-        # resume lit. It waits as a print paused on the button waits, with
-        # no clock of its own: the lid, the interlock loop, a cancel or a
-        # press ends it, and a verdict that closes again takes it back to
-        # the hold and the hold's bound.
+        # resume lit. It waits as a print paused on the button waits: the
+        # lid, the interlock loop, a cancel or a press ends it, a verdict
+        # that closes again takes it back to the hold and the hold's bound,
+        # and the armed window's grace locks and disarms it.
         rearm = False
+        # The armed window's grace (laser_disarm_s), as the GRBL controller
+        # keeps it: a print paused, or re-armed after a hold, that stands
+        # waiting for a press with the session armed is locked and disarmed
+        # once the grace has run (disarmed), and stays paused. The first
+        # press after that is taken under the lock, which the hardware
+        # ignores: it re-arms the session, and the latch is unlocked once
+        # the engine acknowledges the new window with a verdict that permits
+        # fire (rearming); the button then breathes, and the second press
+        # resumes. The re-armed wait has the same grace.
+        disarm_s = self._disarm_s() if lit and pausable else None
+        grace_at = None
+        disarmed = False
+        rearming = False
         if progress is not None:
             progress.send(force=True)
         # The verdict missing while armed: since when, and whether this loop
@@ -2419,17 +2487,20 @@ class Machine(BaseMachine):
                 self._ended_outside = True
                 aborted = True
                 break
-            if v and v.get('verdict') in ENGINE_STOP_VERDICTS:
+            # A print disarmed past the grace still reads the engine's fail
+            # tiers: its session is still open, its fans still judged.
+            stop_v = v if armed else (cooling_svc.verdict() if disarmed else None)
+            if stop_v and stop_v.get('verdict') in ENGINE_STOP_VERDICTS:
                 # The engine's fail tier: it has stopped the kernel and
-                # locked the latch itself, and is ending this client. The
-                # job ends here, whatever the kernel reads on this pass (a
-                # stop's ramp still reads running): the latch locked, a stop
-                # of this loop's own, no retrace, no resume, and no park
-                # after it. The fail tiers never offer a resume.
+                # locked the latch itself (and on FIRE and CRASH is ending
+                # this client). The job ends here, whatever the kernel reads
+                # on this pass (a stop's ramp still reads running): the latch
+                # locked, a stop of this loop's own, no retrace, no resume,
+                # and no park after it. The fail tiers never offer a resume.
                 logger.error('cooling verdict %s: the engine stopped the job; it ends here',
-                             v.get('verdict'))
+                             stop_v.get('verdict'))
                 if pausable:
-                    self._fault_report(v)
+                    self._fault_report(stop_v)
                 self._latch_lock()
                 self._stop_quietly('fail tier')
                 self._wait_kernel_idle()
@@ -2476,6 +2547,13 @@ class Machine(BaseMachine):
                 aborted = True
             if aborted:
                 if not paused and not feed_held and not verdict_held:
+                    # A print's latch is locked before its stop, as the
+                    # button pause locks it (a service cancel, the lid, the
+                    # interlock loop, a shutdown, a feed failure): a second
+                    # gate over the kernel's park of FIRE as the stop's
+                    # deceleration starts.
+                    if lit:
+                        self._latch_lock()
                     cnc.stop()
                     self._wait_kernel_idle()
                 break
@@ -2487,9 +2565,43 @@ class Machine(BaseMachine):
             # gets the lock released once the verdict permits fire again:
             # the button breathes only from then, and the press that
             # resumes it is taken with the latch unlocked.
-            if lit and paused and verdict_latched and v_resume and v_fire_ok:
+            #
+            # The armed window's grace (disarm_s): a print that stands paused,
+            # or re-armed and waiting for its press, with the session armed
+            # is locked and disarmed once the grace has run, and stays
+            # paused, dark. A cancel, the lid and the interlock loop end it
+            # as they end any pause (above).
+            if disarm_s is not None and (paused or rearm) and not disarmed:
+                if grace_at is None:
+                    grace_at = monotonic() + disarm_s
+                elif monotonic() >= grace_at:
+                    logger.info('the print waited %.0f s for its press (laser_disarm_s): the '
+                                'laser is locked and the session disarmed; a press re-arms it',
+                                disarm_s)
+                    self._latch_lock()
+                    cooling_svc.set_armed(False)
+                    verdict_latched = True
+                    disarmed = True
+                    rearming = False
+                    grace_at = None
+                    if rearm:
+                        # A re-armed hold becomes a pause: its verdict has
+                        # cleared, and only the press is owed.
+                        rearm = False
+                        verdict_held = False
+                        paused = True
+                    continue
+            elif not disarmed:
+                grace_at = None
+            # The re-arm after the grace unlocks only once the engine has
+            # acknowledged the new window (armed) with a verdict that permits
+            # fire, as a print's first arm does.
+            if (lit and paused and verdict_latched and v_resume and v_fire_ok
+                    and (v_armed or not rearming)):
                 if self._unlock_in_run():
                     verdict_latched = False
+                    rearming = False
+                    grace_at = None
             if verdict_held:
                 if pausable and v:
                     self._fault_report(v)
@@ -2511,6 +2623,7 @@ class Machine(BaseMachine):
                         # pass, and the hold's bound still ends it.
                         if verdict_latched and self._unlock_in_run():
                             verdict_latched = False
+                            rearming = False
                         if not verdict_latched:
                             self._button_edges = 0
                             rearm = True
@@ -2598,22 +2711,12 @@ class Machine(BaseMachine):
                 if moved:
                     feed_mark, feed_at = self._feeder.written, now
                 if feed_held:
-                    if moved and lit and self._press_live:
-                        # The resume needs the press to have reached the
-                        # laser; one that did not waits for a new press on
-                        # the verdict's terms, below.
-                        latch = self._button_latch_state('the resume')
-                        if latch is None:
-                            self._running_action_cancelled = True
-                            aborted = True
-                            break
-                        if latch:
-                            self._press_live = False
-                    if moved and (v_hold or (lit and not self._press_live)):
-                        # The feed is back but the engine holds, or the
-                        # latch was locked under the feed's hold and the
-                        # press is spent: the same hold, now the verdict's,
-                        # resumed on its terms.
+                    if moved and (v_hold or lit):
+                        # The feed is back but the engine holds, or the job
+                        # is a print, whose latch was locked before the
+                        # feed's stop and whose press is spent: the same
+                        # hold, now the verdict's, resumed on its terms (the
+                        # latch unlocked, then a new press).
                         logger.info('the pulse feed moved again, but the cooling '
                                     'verdict holds or held (%s); staying held',
                                     v.get('verdict') if v else 'no verdict')
@@ -2652,6 +2755,14 @@ class Machine(BaseMachine):
                     logger.error('the pulse feed has not moved in %.0f s with room '
                                  'in the ring (%d bytes fed); stopping the job '
                                  'before the ring runs dry', now - feed_at, feed_mark)
+                    # The latch is locked before the stop, as the button
+                    # pause locks it: a second gate over the kernel's park
+                    # of FIRE as the deceleration starts. The lock spends
+                    # the press: a hold that recovers resumes lit only on a
+                    # new press (the verdict's terms, below).
+                    if lit:
+                        self._latch_lock()
+                        verdict_latched = True
                     if feed_holds > FEED_MAX_HOLDS:
                         logger.error('the feed has stalled %d times this job; '
                                      'canceling rather than cutting it in pieces',
@@ -2694,6 +2805,18 @@ class Machine(BaseMachine):
                             'staying held')
             if pausable and self._button_edges and not feed_held and not rearm:
                 self._button_edges = 0
+                if disarmed:
+                    # Past the grace: taken under the lock, which the hardware
+                    # ignores, so it resumes nothing. It re-arms the session;
+                    # the latch is unlocked once the engine acknowledges the
+                    # new window (above), and the next press resumes.
+                    logger.info('button pressed while paused past the grace; re-arming the '
+                                'laser for the press that resumes')
+                    disarmed = False
+                    rearming = True
+                    grace_at = None
+                    cooling_svc.set_armed(True)
+                    continue
                 if paused and v_hold:
                     logger.info('button pressed while paused, but the cooling '
                                 'verdict holds (%s); staying held',
