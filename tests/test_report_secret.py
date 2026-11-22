@@ -79,6 +79,83 @@ class ReportSecretTests(unittest.TestCase):
             self.assertNotIn('GF_REPORT_SECRET', os.environ)
 
 
+class ReporterTests(unittest.TestCase):
+    """The reporter thread's timer and the action thread's reports: while
+    armed, the timer reports only with a fresh heartbeat from the control
+    loop; one report is on the wire at a time, built and sent in one piece;
+    a failed report is said once a streak, with its HTTP status, and the
+    recovery once."""
+
+    def setUp(self):
+        self.sent = []
+        self.open = lambda req, timeout=None: (self.sent.append(req.full_url), mock.MagicMock())[1]
+        patcher = mock.patch.object(coolsvc._DIRECT, 'open',
+                                    lambda req, timeout=None: self.open(req, timeout))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ['GF_REPORT_SECRET'] = SECRET
+        self.addCleanup(os.environ.pop, 'GF_REPORT_SECRET', None)
+
+    def _one_pass(self, svc):
+        """One pass of the reporter's timer, then its parting report."""
+        def sleep(s):
+            svc.stop = True
+        with mock.patch.object(coolsvc.time, 'sleep', sleep):
+            svc.run()
+
+    def test_while_armed_the_timer_reports_only_on_a_fresh_heartbeat(self):
+        # The ages are the contract's, not the constant's: 3 s, so a hung loop's
+        # last timer report is at most 3 s after its last beat, inside the
+        # engine's 5 s silence.
+        for armed, beat_age, timer_reports in ((True, 2.5, 1), (True, 3.5, 0), (False, 3.5, 1)):
+            with self.subTest(armed=armed, beat_age=beat_age):
+                svc = CoolingService()
+                svc.armed = armed
+                svc._beat = coolsvc.time.monotonic() - beat_age
+                self.sent.clear()
+                self._one_pass(svc)
+                self.assertEqual(len(self.sent), timer_reports + 1)     # the parting report besides
+
+    def test_a_report_built_before_an_armed_change_never_lands_after_it(self):
+        import threading
+        svc = CoolingService()
+        crossing = []
+
+        def held_open(req, timeout=None):
+            # The timer's report is on the wire: the arm made now waits for it.
+            if not crossing:
+                crossing.append(threading.Thread(target=svc.set_armed, args=(True,)))
+                crossing[0].start()
+                crossing[0].join(0.2)
+                crossing.append(crossing[0].is_alive())
+            self.sent.append(req.full_url)
+            return mock.MagicMock()
+        self.open = held_open
+        svc.report()
+        crossing[0].join(5.0)
+        self.assertTrue(crossing[1], 'the arm went out while another report was on the wire')
+        self.assertEqual([u.split('armed=')[1][:1] for u in self.sent], ['0', '1'])
+
+    def test_a_failed_report_is_said_once_a_streak_with_its_status_and_the_recovery_once(self):
+        from urllib.error import HTTPError
+        answers = [HTTPError('u', 403, 'Forbidden', None, None)] * 2 + [None] * 2
+
+        def answer(req, timeout=None):
+            a = answers.pop(0)
+            if a is not None:
+                raise a
+            return mock.MagicMock()
+        self.open = answer
+        svc = CoolingService()
+        with self.assertLogs(coolsvc.logger, 'WARNING') as logs:
+            for _ in range(4):
+                svc.report()
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn('HTTP 403', logs.output[0])
+        self.assertIn('again', logs.output[1])
+        self.assertFalse([o for o in logs.output if SECRET in o])
+
+
 class ReportRouteTests(unittest.TestCase):
     def test_a_report_goes_to_forgectrl_whatever_proxy_the_environment_names(self):
         import http.server

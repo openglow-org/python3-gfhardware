@@ -31,6 +31,13 @@ REPORT_PERIOD_S = 1.0
 # report period: a slow answer from the daemon (a snapshot's encode on
 # the single core) costs one report, not five.
 REPORT_TIMEOUT_S = 1.0
+# The control loop's heartbeat (CoolingService.tick): every loop that runs
+# while the laser is armed bumps it on each pass. While armed, the reporter's
+# own timer reports only with a beat this fresh, so a control loop that hangs
+# goes silent to the engine, whose hang dead-man stops the kernel and locks
+# the latch 5 s after the last report. The reports the action thread makes
+# itself (set_mode, set_armed) are its own proof of life.
+HEARTBEAT_MAX_S = 3.0
 # The reports go straight to forgectrl on this host: no proxy the
 # environment names (http_proxy, all_proxy) may route them elsewhere.
 _DIRECT = request.build_opener(request.ProxyHandler({}))
@@ -111,6 +118,11 @@ class CoolingService(Thread):
         self.stop = False
         self.armed = False
         self._lock = Lock()
+        # One report on the wire at a time, built and sent under this lock:
+        # a report built before an armed change never lands after it.
+        self._send_lock = Lock()
+        self._beat = time.monotonic()
+        self._failing = False       # the last report failed (said once per streak)
         self._mode = 'idle'
         self._profile = {}
         self._limits = {}
@@ -133,6 +145,8 @@ class CoolingService(Thread):
         self.report()
 
     def set_armed(self, armed: bool) -> None:
+        if armed:
+            self.tick()             # the arm is the action thread's own beat
         self.armed = bool(armed)
         self.report()
 
@@ -170,27 +184,54 @@ class CoolingService(Thread):
         with self._lock:
             self._limits = {}
 
+    def tick(self) -> None:
+        """The control loop's heartbeat: called on every pass of a loop that
+        runs while the laser is armed (HEARTBEAT_MAX_S)."""
+        self._beat = time.monotonic()
+
+    def _alive(self) -> bool:
+        """Whether the reporter's own timer may report: always while
+        disarmed, and while armed only with a fresh heartbeat."""
+        return not self.armed or time.monotonic() - self._beat <= HEARTBEAT_MAX_S
+
     def report(self) -> None:
-        with self._lock:
-            params = {'mode': self._mode, 'armed': int(self.armed)}
-            params.update(self._profile)
-            params.update(self._limits)
-        try:
-            _DIRECT.open(
-                request.Request('%s?%s' % (self._url, parse.urlencode(params)),
-                                headers=self._headers, method='POST'),
-                timeout=REPORT_TIMEOUT_S).close()
-        except Exception as e:
-            # Level-triggered: the next report self-heals. Nothing a
-            # half-restarted engine can throw (http.client exceptions
-            # included) may kill the reporter thread - or abort a job when
-            # report() is called from set_mode/set_armed on the action
-            # thread.
-            logger.debug('cooling report failed: %s', e)
+        # Built and sent under one lock: the reporter thread's report and the
+        # action thread's (set_armed, set_mode) never cross on the wire, so
+        # the engine never takes an older state after a newer one.
+        with self._send_lock:
+            with self._lock:
+                params = {'mode': self._mode, 'armed': int(self.armed)}
+                params.update(self._profile)
+                params.update(self._limits)
+            try:
+                _DIRECT.open(
+                    request.Request('%s?%s' % (self._url, parse.urlencode(params)),
+                                    headers=self._headers, method='POST'),
+                    timeout=REPORT_TIMEOUT_S).close()
+            except Exception as e:
+                # Level-triggered: the next report self-heals. Nothing a
+                # half-restarted engine can throw (http.client exceptions
+                # included) may kill the reporter thread - or abort a job
+                # when report() is called from set_mode/set_armed on the
+                # action thread. The first failure of a streak is said with
+                # its HTTP status (a refused secret is 403), and the
+                # recovery once; the request's headers never are.
+                if not self._failing:
+                    self._failing = True
+                    code = getattr(e, 'code', None)
+                    logger.warning('cooling report failed: %s',
+                                   'HTTP %s' % code if code is not None else type(e).__name__)
+                return
+            if self._failing:
+                self._failing = False
+                logger.warning('cooling reports reach the engine again')
 
     def run(self):
         while not self.stop:
-            self.report()
+            # While armed, the control loop's heartbeat gates this timer's
+            # report: a hung loop goes silent to the engine.
+            if self._alive():
+                self.report()
             time.sleep(REPORT_PERIOD_S)
         # Parting report: the shutdown path set idle/disarmed before
         # stopping the reporter, so the engine hears the final state even

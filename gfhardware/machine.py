@@ -139,6 +139,15 @@ AIRFLOW_FAULTS = (('exhaust', 'exhaust_fan_alert'), ('air_assist', 'air_assist_a
 # ended and started again too. A run that reads one of them ends there: a
 # stop of its own, no retrace, no resume and no park, the fault reported.
 ENGINE_STOP_VERDICTS = ('FIRE', 'CRASH', 'AIRFLOW', 'CRITICAL')
+# The client's emission witness, while a print is armed: the kernel's count
+# of the laser's gated output, read once a second while the kernel is not
+# running, from WITNESS_HOLDOFF_S after it was last seen running (the count's
+# sample window lags the end of a lit run and its deceleration). A count above
+# 0 there is energy no run commanded: the latch locked, a stop, the print
+# canceled. WITNESS_BLIND_MAX reads in a row that fail are met the same way.
+WITNESS_PERIOD_S = 1.0
+WITNESS_HOLDOFF_S = 3.0
+WITNESS_BLIND_MAX = 3
 
 # forgectrl kills a controller 5 s after its SIGTERM. A shutdown's waits
 # are bounded to end inside that: the running action's thread, the pulse
@@ -798,6 +807,18 @@ class Machine(BaseMachine):
         self._arm_until = None
         self._verdict_wait()
         while not self._running_action_cancelled:
+            if self._stop_count_moved():
+                # A stop this client did not make (an init script's, the
+                # cooling engine's, the supervisor's: each locks the latch
+                # too) has landed since the arm's count: no unlock that
+                # would release that writer's lock, and no press asked for.
+                logger.warning('a stop the print did not make landed in its arm - '
+                               'the print is canceled, the latch stays locked')
+                self._latch_lock()
+                cooling_svc.set_armed(False)
+                self._running_action_cancelled = True
+                self._ended_outside = True
+                break
             if not self._latch_unlock():
                 # The cooling engine locked the latch after the verdict was
                 # read: no press is asked for that could not count, and the
@@ -849,6 +870,7 @@ class Machine(BaseMachine):
         told = False
         lost_since = None
         while True:
+            self._liveness()
             v = cooling_svc.verdict()
             if v is not None:
                 lost_since = None
@@ -940,6 +962,7 @@ class Machine(BaseMachine):
         # wait, so a button held (or stuck) before the wait never arms.
         seen_released = False
         while True:
+            self._liveness()
             switches = self._sw_thread.all_switches()
             reason = self._enclosure_open(switches)
             if self._running_action_cancelled:
@@ -1362,6 +1385,8 @@ class Machine(BaseMachine):
     def _motion_locked(self, msg: dict, pulse_dev, lid_gated: bool = True) -> None:
         """Body of a motion/print job; runs with the deadman fd held."""
         self._ended_outside = False
+        self._witness_reset()
+        self._stop_count = None
         if self._feeder is not None:
             # A feeder the last job could not stop (its thread outlived the
             # stop's join): stopped again here, and while its thread still
@@ -1639,6 +1664,13 @@ class Machine(BaseMachine):
                 # under the name ACK or under another verdict's.
                 logger.error('a fault waits for its Acknowledge on the control panel; the print cannot arm')
                 self._running_action_cancelled = True
+            elif not self._stop_count_start():
+                # The kernel's count of stop requests is taken as the arm
+                # begins: a stop another writer makes from here on (in the
+                # cooling hold, the button wait, the warm-up) is told from
+                # the print's own at the run start's look. A count that
+                # cannot be read: no arm, no unlock.
+                self._running_action_cancelled = True
             else:
                 # The armed session opens and the cooling hold is waited
                 # out with the latch still locked. Only then is the latch
@@ -1708,6 +1740,13 @@ class Machine(BaseMachine):
                 logger.error('run ended with %d of %s bytes fed; the job did not finish',
                              self._feeder.written, self._feeder.job_total)
                 self._running_action_cancelled = True
+            # The run is over: the latch locked and the engine told before
+            # anything that can take time (the step accounting's settle, up
+            # to 60 s, and the feeder's stop): from here the engine's own
+            # emission witness watches, and nothing armed waits on a loop
+            # that does not beat.
+            self._latch_lock()
+            cooling_svc.set_armed(False)
             feeder = self._feeder
             if feeder.finished and not self._shutting_down:
                 # The step totals are what the end position is checked
@@ -1729,8 +1768,6 @@ class Machine(BaseMachine):
                 logger.info('pulse data: %d bytes of body, %d bytes of program (%.1f:1)',
                             source.body_size, feeder.written,
                             feeder.written / source.body_size)
-            self._latch_lock()
-            cooling_svc.set_armed(False)
             pos = cnc.position
             expected = self._motion_stats['stats'] or {}
             logger.info('end positions (actual/expected): X (%s/%s), Y (%s/%s), Z (%s/%s)' % (
@@ -1869,6 +1906,7 @@ class Machine(BaseMachine):
         logger.info('%s: holding %.1f s', phase.replace('_', ' '), seconds)
         remaining = seconds
         while remaining > 0:
+            self._liveness()
             if phase == 'warm_up':
                 abort = None
                 if self._running_action_cancelled:
@@ -2153,6 +2191,125 @@ class Machine(BaseMachine):
         self._resume_from = None
         return True
 
+    def _witness_reset(self) -> None:
+        self._witness_next = 0.0
+        self._witness_quiet_from = 0.0
+        self._witness_blind = 0
+
+    def _liveness(self, state=None) -> None:
+        """Every pass of a loop that runs while a print is armed: the
+        heartbeat the cooling reporter needs (a loop that hangs goes silent
+        to the engine, whose hang dead-man then stops the kernel and locks
+        the latch), and, while armed, the client's emission witness.
+        ``state`` is the kernel's state when the pass has read it."""
+        cooling_svc.tick()
+        if cooling_svc.armed:
+            self._emission_witness(state)
+
+    def _emission_witness(self, state=None) -> None:
+        """The kernel's count of the laser's gated output, read once a second
+        while the kernel is not running and WITNESS_HOLDOFF_S past the last
+        time it was seen running: a count above 0 there is energy no run
+        commanded (the engine's own witness is blind to it while this print
+        reports armed). The latch is locked, a stop written and the print
+        canceled, with no unlock, resume or park after it. A count that
+        cannot be read WITNESS_BLIND_MAX times in a row is met the same
+        way."""
+        if not hasattr(self, '_witness_next'):
+            self._witness_reset()
+        now = monotonic()
+        if state is MachineState.RUNNING:
+            self._witness_quiet_from = now + WITNESS_HOLDOFF_S
+            return
+        if now < self._witness_next:
+            return
+        self._witness_next = now + WITNESS_PERIOD_S
+        if state is None and cnc.state is MachineState.RUNNING:
+            self._witness_quiet_from = now + WITNESS_HOLDOFF_S
+            return
+        if now < self._witness_quiet_from:
+            return
+        try:
+            count = cnc.laser_on_sampled
+        except (OSError, ValueError) as e:
+            self._witness_blind += 1
+            if self._witness_blind == 1:
+                logger.warning('the emission witness cannot read the laser count (%s)', e)
+            if self._witness_blind < WITNESS_BLIND_MAX:
+                return
+            why = 'the laser count cannot be read'
+        else:
+            self._witness_blind = 0
+            if count <= 0:
+                return
+            why = 'laser emission sensed with no run playing (count %d)' % count
+        if self._running_action_cancelled:
+            return
+        logger.error('%s - locking the laser, stopping, canceling the print', why)
+        self._latch_lock()
+        self._own_stop('the emission witness')
+        self._running_action_cancelled = True
+        self._ended_outside = True
+
+    def _stop_count_start(self) -> bool:
+        """The kernel's count of stop requests, read as a print's arm
+        begins (a print makes no stop of its own between the arm and its
+        run): from here on a request this client did not make (an init
+        script's stop, the cooling engine's, the supervisor's) is told from
+        its own (_own_stop) at every look before an unlock or a start of
+        motion (_stopped_since_the_pass). False when the count cannot be
+        read: the print does not arm."""
+        try:
+            self._stop_count = cnc.stop_requests
+        except (OSError, ValueError) as e:
+            logger.error("the kernel's count of stop requests cannot be read (%s); "
+                         'the print does not arm', e)
+            self._stop_count = None
+            return False
+        return True
+
+    def _stop_count_moved(self) -> bool:
+        """Whether a stop request this client did not make has landed since
+        the arm (or the count cannot be read): never for a run that took no
+        count."""
+        expected = getattr(self, '_stop_count', None)
+        if expected is None:
+            return False
+        try:
+            now = cnc.stop_requests
+        except (OSError, ValueError) as e:
+            logger.error("the kernel's count of stop requests cannot be read (%s)", e)
+            return True
+        return now != expected
+
+    def _own_stop(self, what: str = None) -> bool:
+        """A stop of this client's own, counted as its own: the count is read
+        after the write. The kernel counts the client's request once, taken
+        or refused (a command is one write, cnc._command), so the count may
+        have moved by one at most since the
+        count the client holds: a count that moved by more holds another
+        writer's request too (before the write or inside it), and is kept as
+        moved, for the next look to cancel on. A write that never reaches the
+        kernel ends the run: without ``what`` by its raise, and the two
+        callers with ``what`` (a fail tier, the emission witness) end it
+        themselves. With ``what`` a refusal
+        (EPERM in a fault) is logged under that name, never raised; without
+        it, it is raised as cnc.stop raises it. True when the write took."""
+        expected = getattr(self, '_stop_count', None)
+        try:
+            if what is None:
+                cnc.stop()
+                return True
+            return self._stop_quietly(what)
+        finally:
+            if expected is not None:
+                try:
+                    now = cnc.stop_requests
+                except (OSError, ValueError):
+                    now = None      # left as it was: the next look reads it and cancels
+                if now is not None and (now - expected) % (1 << 32) <= 1:
+                    self._stop_count = now
+
     def _stopped_since_the_pass(self, what: str) -> bool:
         """The last look before a write that starts motion or unlocks the
         latch inside a run: the run start, a backward run, a resume, an
@@ -2178,6 +2335,17 @@ class Machine(BaseMachine):
             logger.error('%s not written: cooling verdict %s, the engine stopped the job',
                          what, v.get('verdict'))
             self._fault_report(v)
+            self._running_action_cancelled = True
+            self._ended_outside = True
+            return True
+        # The kernel's count of stop requests: one this client did not make
+        # since the run's start (an init script's stop, which locks the
+        # latch too, the cooling engine's, the supervisor's), wherever it
+        # landed (the backward run's tail, a stop ramp, an idle gap), ends
+        # the print here: no unlock, no motion, no park.
+        if self._stop_count_moved():
+            logger.error('%s not written: the machine was stopped by another writer; '
+                         'the print is canceled', what)
             self._running_action_cancelled = True
             self._ended_outside = True
             return True
@@ -2208,6 +2376,7 @@ class Machine(BaseMachine):
         deadline = monotonic() + timeout_s
         while monotonic() < deadline:
             state = cnc.state
+            cooling_svc.tick()
             if state is MachineState.IDLE:
                 return True
             if state is not MachineState.RUNNING:
@@ -2340,6 +2509,17 @@ class Machine(BaseMachine):
             logger.warning('return home: shutting down; the park does not run')
             self._stop_quietly('return home')
             return True
+        if lit and getattr(self, '_stop_count', None) is None:
+            # A lit run holds the count its arm took (_stop_count_start);
+            # with none, the run does not start.
+            logger.error("a print's run with no count of stop requests from its arm; "
+                         'the print does not start')
+            self._latch_lock()
+            cooling_svc.set_armed(False)
+            self._running_action_cancelled = True
+            if not self.homing_session:
+                set_button_color(ButtonColor.OFF)
+            return True
         if not park and self._stopped_since_the_pass('the run'):
             # The last look before the run start: a stop that landed since
             # the checks above (the stop signal's handler, a cancel, the
@@ -2412,6 +2592,7 @@ class Machine(BaseMachine):
         fallen_back = False
         while True:
             state = cnc.state
+            self._liveness(state)
             if progress is not None:
                 progress.send()
             armed = cooling_svc.armed
@@ -2482,7 +2663,7 @@ class Machine(BaseMachine):
                 logger.error('pulse buffer ran dry mid-run after %s bytes; '
                              'position is no longer trusted',
                              cnc.position.bytes.processed)
-                cnc.stop()
+                self._own_stop()
                 self._running_action_cancelled = True
                 self._ended_outside = True
                 aborted = True
@@ -2502,7 +2683,7 @@ class Machine(BaseMachine):
                 if pausable:
                     self._fault_report(stop_v)
                 self._latch_lock()
-                self._stop_quietly('fail tier')
+                self._own_stop('fail tier')
                 self._wait_kernel_idle()
                 self._running_action_cancelled = True
                 self._ended_outside = True
@@ -2554,7 +2735,7 @@ class Machine(BaseMachine):
                     # deceleration starts.
                     if lit:
                         self._latch_lock()
-                    cnc.stop()
+                    self._own_stop()
                     self._wait_kernel_idle()
                 break
 
@@ -2678,7 +2859,7 @@ class Machine(BaseMachine):
             elif v_hold and not paused and not feed_held:
                 logger.warning('cooling verdict asks for a hold (%s); pausing',
                                v.get('verdict') if v else 'no verdict')
-                cnc.stop()
+                self._own_stop()
                 if not self._wait_kernel_idle():
                     break               # fault: the state read above ends the loop
                 pos = cnc.position
@@ -2769,10 +2950,10 @@ class Machine(BaseMachine):
                                      feed_holds)
                         self._running_action_cancelled = True
                         aborted = True
-                        cnc.stop()
+                        self._own_stop()
                         self._wait_kernel_idle()
                         break
-                    cnc.stop()
+                    self._own_stop()
                     if not self._wait_kernel_idle():
                         break               # fault: the state read above ends the loop
                     pos = cnc.position
@@ -2870,7 +3051,7 @@ class Machine(BaseMachine):
                 relock = lit and not verdict_latched
                 if relock:
                     self._latch_lock()
-                cnc.stop()
+                self._own_stop()
                 if not self._wait_kernel_idle():
                     break                   # fault: the state read above ends the loop
                 pos = cnc.position
@@ -2903,6 +3084,7 @@ class Machine(BaseMachine):
         if lit:
             # However the run ended, the latch is locked here, at once.
             self._latch_lock()
+        self._stop_count = None
         end_state = cnc.state
         logger.info('current state: %s' % end_state)
         if end_state is not MachineState.IDLE:

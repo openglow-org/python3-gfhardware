@@ -12,6 +12,7 @@ stands in for the module's sysfs tree (the run-loop suite fakes them all):
   - an unreadable or unknown kernel state reads as UNKNOWN, never as a fault
   - streaming reads live only on a 1
   - the position counters are signed, and a backtrack keeps its sign
+  - a command is one write, a refused one included
   - under the broker the reset leaves the rail alone
   - the verdict-loss fallback writes the heater off and the run airflow
   - the lens sweep is bounded, and the lens mode is encoded and checked
@@ -100,6 +101,23 @@ class KernelWrapperTests(SysfsCase):
             with self.assertRaises(RuntimeError):
                 cnc.laser_latch(1)
         self.assertEqual(self.got('cnc/laser_latch'), '1')
+
+    def test_a_refused_command_is_one_write(self):
+        # The kernel counts a refused stop as a request: the command is
+        # written once, and a refusal is not written again at the close.
+        cnc.stop()
+        self.assertEqual(self.got('cnc/stop'), '1')
+        real_write = os.write
+        calls = []
+
+        def refuse(fd, data):
+            calls.append(data)
+            raise PermissionError(1, 'EPERM')
+        with mock.patch.object(cnc_mod.os, 'write', refuse):
+            with self.assertRaises(PermissionError):
+                cnc.stop()
+        self.assertIs(os.write, real_write)
+        self.assertEqual(calls, [b'1'])
 
     def test_a_backtrack_keeps_its_sign(self):
         cnc.resume(-5)

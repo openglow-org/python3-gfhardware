@@ -47,7 +47,14 @@ class _CNC(object):
 
     @staticmethod
     def _command(cmd: str):
-        write_file(SYSFS_GF_BASE + 'cnc/' + cmd, '1')
+        """One command, one write: unbuffered, so a refused command is not
+        written again when the file closes (the kernel counts every stop
+        request it is handed, taken or refused)."""
+        fd = os.open(SYSFS_GF_BASE + 'cnc/' + cmd, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.write(fd, b'1')
+        finally:
+            os.close(fd)
 
     @staticmethod
     def _dev_seek(count):
@@ -89,6 +96,21 @@ class _CNC(object):
     @property
     def faults(self) -> str:
         return read_file(SYSFS_GF_BASE + 'cnc/faults')
+
+    @property
+    def laser_on_sampled(self) -> int:
+        """The kernel's count of the laser's gated output over its ~1 s
+        sample window: physical evidence of emission, not a commanded
+        state. Raises OSError or ValueError when it cannot be read."""
+        return int(read_file(SYSFS_GF_BASE + 'cnc/laser_on_sampled'))
+
+    @property
+    def stop_requests(self) -> int:
+        """The kernel's count of stop requests (a stop, a halt, a disable,
+        the dead-man close, from any writer, in every state, taken or
+        refused) since the module loaded, wrapping at 2^32. Raises OSError
+        or ValueError when it cannot be read."""
+        return int(read_file(SYSFS_GF_BASE + 'cnc/stop_requests'))
 
     @staticmethod
     def laser_latch(val):

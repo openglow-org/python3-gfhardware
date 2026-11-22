@@ -229,6 +229,12 @@ class FakeCNC:
         self.at_state_read = None
         # Motor settings written under a run, each refused.
         self.motor_lock_refusals = 0
+        # The kernel's count of stop requests (every writer's), the laser's
+        # gated output count, and a read of either that fails.
+        self._stop_requests = 0
+        self.stop_requests_error = None
+        self.emission = 0
+        self.laser_on_sampled_error = None
 
     @property
     def step_freq(self):
@@ -265,14 +271,36 @@ class FakeCNC:
         self._reads_left = self.run_reads
 
     def stop(self):
+        # The kernel counts a stop request taken or refused.
+        self._stop_requests += 1
         if self.stop_error is not None:
             raise self.stop_error
         if self._state is MachineState.FAULT:
             raise PermissionError(errno.EPERM, 'EPERM')
         self.writes.append(('stop', 1))
-        self.outside_stop()
+        self._stopped()
+
+    @property
+    def stop_requests(self):
+        """cnc/stop_requests: every writer's stop requests, or a read that fails."""
+        if self.stop_requests_error is not None:
+            raise self.stop_requests_error
+        return self._stop_requests
+
+    @property
+    def laser_on_sampled(self):
+        """cnc/laser_on_sampled: the gated output's count, or a read that fails."""
+        if self.laser_on_sampled_error is not None:
+            raise self.laser_on_sampled_error
+        return self.emission
 
     def outside_stop(self):
+        """Another writer's stop request (an init script, the cooling
+        engine, the supervisor): counted, and the kernel's stop."""
+        self._stop_requests += 1
+        self._stopped()
+
+    def _stopped(self):
         """The kernel stopped: idle at once, or after stop_reads more
         reads of RUNNING, and short of the program. A stop under a ramp
         already playing changes nothing."""
@@ -565,6 +593,7 @@ class FakeCooling:
         self._fire_ok, self._hold, self.ack, self.name = True, None, True, 'OK'
 
     def fallback_airflow(self): self.fallbacks += 1
+    def tick(self): self.ticks = getattr(self, 'ticks', 0) + 1
     def clear_profile(self): pass
     def set_limits(self, limits): self.limits = dict(limits)
     def clear_limits(self): self.limits = {}
@@ -1225,6 +1254,7 @@ class RunLoopTests(unittest.TestCase):
                 else:
                     machine_mod.FEED_STALL_S, machine_mod.FEED_MAX_HOLDS = 0.2, 0
                     self.m._feeder = FakeFeeder(written=1000)
+                self.m._stop_count_start()      # the count its arm takes
                 self.assertTrue(self.m._run_loop(pausable=True, lit=True))
                 w = CNC.writes
                 self.assertEqual(w.count(('stop', 1)), 1)
@@ -2184,6 +2214,7 @@ class FeedWatchdogTests(unittest.TestCase):
         SW._later(0.5, lambda: setattr(CNC, 'hw_latch', 1))
         SW._later(0.6, lambda: setattr(feeder, 'moving', True))
         SW._later(1.4, lambda: setattr(self.m, '_running_action_cancelled', True))
+        self.m._stop_count_start()      # the count its arm takes
         aborted = self.m._run_loop(pausable=True, lit=True)
         self.assertTrue(aborted)
         self.assertIn(('stop', 1), CNC.writes, 'the run started and was held for its feed')
@@ -2207,6 +2238,7 @@ class FeedWatchdogTests(unittest.TestCase):
         clock.at(0.85, lambda: before_press.append((('resume', 1950) in CNC.writes, CNC.latch)))
         clock.press(0.9)
         clock.at(1.2, lambda: setattr(CNC, '_reads_left', 1))
+        self.m._stop_count_start()      # the count its arm takes
         aborted = self.m._run_loop(pausable=True, lit=True)
         self.assertFalse(aborted)
         w = CNC.writes
@@ -3504,6 +3536,77 @@ class FeederExitTests(unittest.TestCase):
                         'the warm-up is announced after the press')
         self.assertEqual(CNC.streaming_writes[:1], [0], 'the job starts out of live-feed mode')
 
+    def test_a_stop_another_writer_makes_after_the_arm_cancels_the_print_unlocking_nothing(self):
+        # The kernel's count of stop requests is taken as the arm begins. A
+        # stop another writer makes with its latch lock (forgectrl's lever:
+        # the lock, then the stop) in the arm's wait on the cooling verdict,
+        # in the button wait or in the warm-up is not the print's own: the
+        # look before the arm's unlock (the verdict wait's end, and the press
+        # asked again once the lock spent the press, and the button wait's
+        # hand-back when the verdict then drops) cancels the print there, so
+        # nothing after the stop unlocks the latch, no warm-up is announced
+        # after a cancel at the verdict wait's end, and no run starts: no
+        # park either, with the head away from the job start. A bare
+        # stop in the warm-up (no lock: a supervisor's underrun
+        # acknowledgment) spends no press, and the run start's look cancels
+        # it. A count that cannot be read at the arm: no arm, no unlock, no
+        # run.
+        for when in ('the verdict wait', 'the button wait', 'the hand-back', 'the warm-up',
+                     'a bare stop in the warm-up', 'unreadable at the arm'):
+            with self.subTest(when):
+                self.tearDown()
+                self.setUp()
+                self.feed_completes = True
+                # The head away from the job start: a park would show as a
+                # run. A print canceled before its arm parks (no stop came).
+                CNC.xy_steps = (0, 0) if when == 'unreadable at the arm' else (400, 300)
+                CNC.run_reads = 3
+                clock = MachineClock(self, self.m)
+
+                def lever(lock=True):
+                    CNC.writes.append(('lever', 1))
+                    if lock:
+                        CNC.laser_latch(1)
+                    CNC.outside_stop()
+                if when == 'the verdict wait':
+                    COOL._fire_ok = False
+                    clock.at(0.02, lever)
+                    clock.at(0.04, lambda: setattr(COOL, '_fire_ok', True))
+                    clock.press(1.50)
+                elif when == 'the button wait':
+                    clock.at(0.30, lever)
+                    clock.press(0.50)
+                    clock.press(4.00)
+                elif when == 'the hand-back':
+                    clock.at(0.30, lever)
+                    clock.at(0.35, lambda: setattr(COOL, '_fire_ok', False))
+                    clock.at(0.80, lambda: setattr(COOL, '_fire_ok', True))
+                    clock.press(3.00)
+                    clock.press(6.00)
+                elif when == 'the warm-up':
+                    clock.press(0.20)
+                    clock.at(0.60, lever)
+                    clock.press(4.00)
+                elif when == 'a bare stop in the warm-up':
+                    clock.press(0.20)
+                    clock.at(0.60, lambda: lever(lock=False))
+                else:
+                    CNC.stop_requests_error = OSError(errno.ENOENT, 'ENOENT')
+                    clock.press(0.50)
+                self.m._motion_locked(self._print(), None)
+                self.assertTrue(self.m._running_action_cancelled)
+                self.assertNotIn(('run', 1), CNC.writes)
+                self.assertEqual(CNC.latch, 1)
+                if when == 'unreadable at the arm':
+                    self.assertNotIn(True, COOL.arms)
+                    self.assertNotIn(('laser_latch', 0), CNC.writes)
+                else:
+                    after = CNC.writes[CNC.writes.index(('lever', 1)):]
+                    self.assertNotIn(('laser_latch', 0), after, 'an unlock after the stop')
+                    self.assertFalse(COOL.armed)
+                if when == 'the verdict wait':
+                    self.assertNotIn('print:warmup:starting', EVENTS)
+
     def test_a_job_that_cannot_be_loaded_never_arms(self):
         # The feeder could not get the job into the ring (a write error, or
         # its refusal of a FIRE byte before any power byte): the print is
@@ -3530,11 +3633,18 @@ class FeederExitTests(unittest.TestCase):
         CNC.run_reads = 3
         self.m._motion_stats = {'header_data': {'STfr': 10000}}
         self.m._feeder = self._make_feeder(None, None)
+        # The disarm comes before the step accounting's settle (up to 60 s):
+        # nothing armed waits on it, and the engine's witness watches it.
+        at_settle = []
+        settle = self.feeder.settle
+        self.feeder.settle = lambda timeout=60.0: (at_settle.append((COOL.armed, CNC.latch)),
+                                                   settle(timeout))[1]
         SW.press(delay=0.05)
         self.m._feed_and_run(self._print(), self.Source(), True)
         self.assertFalse(self.m._running_action_cancelled)
         self.assertIn(True, COOL.arms)
         self.assertFalse(COOL.armed)
+        self.assertEqual(at_settle, [(False, 1)])
 
     def test_an_unlock_the_cooling_engine_refuses_cancels_the_print_and_asks_for_no_press(self):
         # The engine locked its own hold after the verdict was read: the
@@ -4205,6 +4315,7 @@ class KernelFaultTests(unittest.TestCase):
                 COOL.armed = True
                 self.m._press_live = True
                 with self.assertRaises(OSError) as raised:
+                    self.m._stop_count_start()      # the count its arm takes
                     self.m._run_loop(pausable=True, lit=True)
                 self.assertIs(raised.exception, fault)
                 w = CNC.writes
@@ -4502,6 +4613,7 @@ class VerdictHoldTests(unittest.TestCase):
         CNC.latch = 0
         CNC.hw_latch = 0
         self.m._press_live = True
+        self.m._stop_count_start()      # the count its arm takes
         return self.m._run_loop(pausable=True, lit=True)
 
     def test_a_hold_pauses_and_the_resume_waits_for_a_press_with_the_latch_unlocked(self):
@@ -4649,6 +4761,31 @@ class VerdictHoldTests(unittest.TestCase):
         self.assertEqual([s for s in CNC.starts if s[0] == 'resume'], [('resume', 0, 0)],
                          'one resume, on the second press, with the hardware latch cleared')
 
+    def test_a_stop_another_writer_makes_past_the_grace_cancels_at_the_re_arm(self):
+        # Paused past the grace (1 s), disarmed and locked: another writer's
+        # stop with its lock lands at 1.2. The press at 1.5 re-arms the
+        # session, and the count the arm took still holds that stop: the
+        # re-arm's unlock looks first and cancels the print, with no unlock
+        # and no resume.
+        self._grace(1.0)
+        clock = MachineClock(self, self.m)
+
+        def lever():
+            CNC.writes.append(('lever', 1))
+            CNC.laser_latch(1)
+            CNC.outside_stop()
+        clock.press(0.05)
+        clock.at(1.20, lever)
+        clock.press(1.50)
+        clock.press(2.90)
+        clock.at(3.20, lambda: setattr(CNC, '_reads_left', 1))
+        self.assertTrue(self._run())
+        self.assertTrue(self.m._running_action_cancelled)
+        after = CNC.writes[CNC.writes.index(('lever', 1)):]
+        self.assertNotIn(('laser_latch', 0), after)
+        self.assertFalse([w for w in after if w[0] == 'resume' and w[1] > 0])
+        self.assertEqual(CNC.latch, 1)
+
     def test_a_re_arm_the_engine_does_not_acknowledge_inside_the_grace_is_disarmed_again(self):
         # Disarmed past the grace (1 s here), re-armed by the press at 1.4;
         # the engine never acknowledges the new window, so the latch stays
@@ -4734,6 +4871,7 @@ class VerdictHoldTests(unittest.TestCase):
         clock.press(t + 0.05)
         clock.press(t + 0.50)
         clock.at(t + 0.80, lambda: setattr(CNC, '_reads_left', 1))
+        self.m._stop_count_start()      # the count its arm takes
         self.assertFalse(self.m._run_loop(pausable=True, lit=True))
         self.assertEqual(beam_back, [49490], 'its own lead, nothing owed to the last job')
 
@@ -5247,6 +5385,201 @@ class VerdictHoldTests(unittest.TestCase):
                     self.m._return_home(None)
                     self.assertNotIn(('clear_pulse', 1), CNC.writes)
 
+    def test_a_stop_another_writer_made_cancels_the_print_wherever_it_lands(self):
+        # The kernel's count of stop requests, read at the arm and at every
+        # look before an unlock: a request this client did not make
+        # (an init script's stop, which locks the latch too) cancels the
+        # print with no unlock, no resume and no park, also where the
+        # backward run still ends whole: on its tail past the waypoint, on
+        # the pause's own stop ramp, on the print's deceleration from a stop
+        # that landed just before the pause, and in the idle gap between the
+        # backward run's end and the unlock. The client's own stops (the
+        # pause's) are its own: the other pause tests resume.
+        for window in ('the backward run', 'the pause stop ramp', 'just before the pause',
+                       'the idle gap', 'inside the client\'s own stop'):
+            with self.subTest(window):
+                self.tearDown()
+                self.setUp()
+                vars(CNC).pop('resume', None)       # the last rows' stand-ins
+                vars(CNC).pop('stop', None)
+                clock = MachineClock(self, self.m)
+                CNC.xy_steps = (500, 300)
+
+                def outside():
+                    CNC.outside_stop()
+                    CNC.latch = CNC.hw_latch = 1
+                if window == 'the backward run':
+                    resume = CNC.resume
+
+                    def walked(steps):
+                        resume(steps)
+                        if steps < 0:
+                            CNC._stop_requests += 1     # the run ends whole all the same
+                            CNC.latch = CNC.hw_latch = 1
+                    CNC.resume = walked
+                    self.addCleanup(vars(CNC).pop, 'resume', None)
+                    clock.press(0.05)
+                elif window == 'the pause stop ramp':
+                    CNC.stop_reads = 5
+                    clock.press(0.05)
+                    clock.at(0.07, outside)
+                elif window == 'just before the pause':
+                    CNC.stop_reads = 5
+                    clock.at(0.05, outside)
+                    clock.press(0.06)
+                elif window == 'inside the client\'s own stop':
+                    stop = CNC.stop
+
+                    def raced():
+                        CNC._stop_requests += 1         # another writer's, inside the write
+                        CNC.latch = CNC.hw_latch = 1
+                        stop()
+                    CNC.stop = raced
+                    self.addCleanup(vars(CNC).pop, 'stop', None)
+                    clock.press(0.05)
+                else:
+                    played, reads = self.m._played, []
+
+                    def gap():
+                        reads.append(1)
+                        if len(reads) == 2:     # the read after the backward run's end
+                            CNC._stop_requests += 1
+                        return played()
+                    self.m._played = gap
+                    clock.press(0.05)
+                clock.press(0.50)
+                clock.press(1.00)
+                clock.at(1.50, lambda: setattr(CNC, '_reads_left', 1))
+                self.assertTrue(self._run())
+                self.assertTrue(self.m._running_action_cancelled)
+                self.assertNotIn(('laser_latch', 0), CNC.writes)
+                self.assertFalse([w for w in CNC.writes if w[0] == 'resume' and w[1] > 0])
+                self.assertEqual(CNC.latch, 1)
+                self.m._return_home(None)
+                self.assertNotIn(('clear_pulse', 1), CNC.writes)
+
+    def test_the_clients_own_stop_is_judged_across_the_counts_wrap(self):
+        # The kernel's count is 32 bits. Held at 2**32 - 1, a count of 0
+        # after the client's stop is its own (taken); 1 holds another
+        # writer's request too (kept, and the next look cancels).
+        for now, own in ((0, True), (1, False)):
+            with self.subTest(now=now):
+                self.tearDown()
+                self.setUp()
+                vars(CNC).pop('stop', None)
+                self.m._stop_count = (1 << 32) - 1
+
+                def stop(now=now):
+                    CNC.writes.append(('stop', 1))
+                    CNC._stop_requests = now
+                CNC.stop = stop
+                self.addCleanup(vars(CNC).pop, 'stop', None)
+                self.m._own_stop()
+                self.assertEqual(self.m._stop_count, now if own else (1 << 32) - 1)
+                self.assertIs(self.m._stop_count_moved(), not own)
+
+    def test_a_count_of_stop_requests_that_cannot_be_read_fails_closed(self):
+        # Unread at the arm, the run holds no count: the print does not start
+        # (the arm itself: test_a_stop_another_writer_makes_after_the_arm_...).
+        # Unread at the look before the pause's unlock: the print is canceled
+        # there.
+        for when in ('the start', 'the unlock'):
+            with self.subTest(when):
+                self.tearDown()
+                self.setUp()
+                clock = MachineClock(self, self.m)
+                if when == 'the start':
+                    CNC.stop_requests_error = OSError(errno.ENOENT, 'ENOENT')
+                else:
+                    clock.at(0.06, lambda: setattr(CNC, 'stop_requests_error',
+                                                   OSError(errno.EIO, 'EIO')))
+                    clock.press(0.05)
+                self.assertTrue(self._run())
+                self.assertTrue(self.m._running_action_cancelled)
+                self.assertNotIn(('laser_latch', 0), CNC.writes)
+                if when == 'the start':
+                    self.assertNotIn(('run', 1), CNC.writes)
+
+    def test_the_client_witness_cancels_a_print_on_emission_with_no_run_playing(self):
+        # A print paused on the button: the kernel idle, the latch unlocked
+        # for the press. The laser's gated output counted there, from 3 s
+        # after the run was last seen playing, is energy no run commanded:
+        # the latch locked, a stop, the print canceled, nothing resumed and
+        # no park. Inside the 3 s (the sample window's lag) it is not judged.
+        # A count that cannot be read three times in a row is met the same
+        # way.
+        for case in ('emission', 'inside the hold-off', 'unreadable'):
+            with self.subTest(case):
+                self.tearDown()
+                self.setUp()
+                clock = MachineClock(self, self.m)
+                CNC.xy_steps = (500, 300)
+                clock.press(0.05)                   # pause
+                if case == 'emission':
+                    clock.at(0.30, lambda: setattr(CNC, 'emission', 4))
+                elif case == 'inside the hold-off':
+                    clock.at(0.30, lambda: setattr(CNC, 'emission', 4))
+                    clock.at(2.00, lambda: setattr(CNC, 'emission', 0))
+                    clock.press(3.50)               # resume
+                    clock.at(4.00, lambda: setattr(CNC, '_reads_left', 1))
+                else:
+                    clock.at(0.30, lambda: setattr(CNC, 'laser_on_sampled_error',
+                                                   OSError(errno.EIO, 'EIO')))
+                aborted = self._run()
+                if case == 'inside the hold-off':
+                    self.assertFalse(aborted)
+                    self.assertIn(('resume', 1950), CNC.writes)
+                    continue
+                self.assertTrue(aborted)
+                self.assertTrue(self.m._running_action_cancelled)
+                self.assertGreaterEqual(clock.elapsed, machine_mod.WITNESS_HOLDOFF_S)
+                self.assertFalse([w for w in CNC.writes if w[0] == 'resume' and w[1] > 0])
+                self.assertEqual(CNC.latch, 1)
+                unlock = len(CNC.writes) - 1 - CNC.writes[::-1].index(('laser_latch', 0))
+                after = CNC.writes[unlock:]
+                self.assertLess(after.index(('laser_latch', 1)), after.index(('stop', 1)),
+                                'the latch locked, then the stop')
+                self.m._return_home(None)
+                self.assertNotIn(('clear_pulse', 1), CNC.writes)
+
+    def test_the_armed_loops_beat_for_the_cooling_reporter(self):
+        # Every loop that runs while a print is armed bumps the reporter's
+        # heartbeat on each pass (a hung one goes silent to the engine, and
+        # one that does not beat is stopped by the engine's dead-man): the
+        # run loop paused on the button, the button wait, the warm-up, the
+        # arm's wait on the cooling verdict and the wait for a stop's ramp,
+        # each beating between 1 s and 2 s of a wait that lasts past 2 s.
+        for loop in ('the run loop', 'the button wait', 'the warm-up', 'the verdict wait',
+                     'the ramp wait'):
+            with self.subTest(loop):
+                self.tearDown()
+                self.setUp()
+                clock = MachineClock(self, self.m)
+                beats = []
+                clock.at(1.00, lambda: beats.append(getattr(COOL, 'ticks', 0)))
+                clock.at(2.00, lambda: beats.append(getattr(COOL, 'ticks', 0)))
+                if loop == 'the run loop':
+                    clock.press(0.05)
+                    clock.press(2.10)
+                    clock.at(2.50, lambda: setattr(CNC, '_reads_left', 1))
+                    self.assertFalse(self._run())
+                elif loop == 'the button wait':
+                    clock.press(2.10)
+                    self.m._button_wait({'id': 42})
+                elif loop == 'the warm-up':
+                    self.m._dwell('warm_up')        # WARM_UP_DEFAULT_S, 3 s
+                elif loop == 'the ramp wait':
+                    CNC._state = MachineState.RUNNING
+                    CNC._reads_left = 10 ** 9
+                    clock.at(2.10, lambda: setattr(CNC, '_reads_left', 1))
+                    self.assertTrue(self.m._wait_kernel_idle())
+                else:
+                    COOL._fire_ok = False
+                    clock.at(2.10, self._release)
+                    self.m._verdict_wait()
+                self.assertFalse(self.m._running_action_cancelled)
+                self.assertGreaterEqual(beats[1] - beats[0], 2, 'a beat on every pass')
+
     def test_a_cancel_between_a_holds_clearing_and_its_unlock_leaves_the_latch_locked(self):
         # The three unlocks inside a run: a button pause's own, after its
         # retrace; the re-arm of a hold whose verdict locked the latch; and
@@ -5555,6 +5888,7 @@ class VerdictHoldTests(unittest.TestCase):
                     COOL.stale = True
                 elif case == 'unacknowledged':
                     COOL.ack = False
+                self.m._stop_count_start()      # the count its arm takes
                 aborted = self.m._run_loop(pausable=True, lit=True)
                 self.assertTrue(aborted)
                 self.assertTrue(self.m._running_action_cancelled)
