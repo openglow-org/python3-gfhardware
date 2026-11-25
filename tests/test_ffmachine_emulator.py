@@ -100,6 +100,10 @@ class EmulatorBuild(unittest.TestCase):
 
     def test_settings_report_carries_the_values_so_the_service_hunts(self):
         ffmachine.build_emulator(self.work, self.work)
+        # the PIC's ID word as the machine's start read it (another
+        # firmware build's), which the report carries as PCid
+        self.addCleanup(set_cfg, 'MACHINE.PIC_ID', get_cfg('MACHINE.PIC_ID'))
+        set_cfg('MACHINE.PIC_ID', 0x4dac)
         q = Queue()
         settings_mod.send_report(q, {'id': 77})
         frame = json.loads(q.get_nowait())
@@ -110,6 +114,7 @@ class EmulatorBuild(unittest.TestCase):
                         % frame['settings'])
         self.assertEqual(values['SAid'], 77)
         self.assertIn('MCsn', values)
+        self.assertEqual(values['PCid'], 0x4dac)
 
 
 def set_identity(test):

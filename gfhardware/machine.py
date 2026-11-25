@@ -548,6 +548,12 @@ class Machine(BaseMachine):
         set_cfg('MACHINE.HEAD_FIRMWARE', head.version, True)
         set_cfg('MACHINE.HEAD_ID', head.hardware_id, True)
         set_cfg('MACHINE.HEAD_SERIAL', head.serial, True)
+        # The PIC's ID word, a constant of its firmware build, which the
+        # settings report carries (PCid) as the factory's does.
+        try:
+            set_cfg('MACHINE.PIC_ID', int(read_file(SYSFS_GF_BASE + 'pic/id')), True)
+        except (OSError, ValueError) as e:
+            logger.warning("the PIC's ID could not be read (%s): the settings report carries the default", e)
 
         set_cfg('MACHINE.SERIAL', id.serial(), True)
         set_cfg('MACHINE.HOSTNAME', id.hostname(), True)

@@ -752,10 +752,23 @@ sys.modules['gfhardware.cooling'].__all__ = list(REAL_COOLING.__all__)
 
 import gfhardware.machine as machine_mod          # noqa: E402
 from gfhardware.machine import Machine             # noqa: E402
-from gfutilities.configuration import set_cfg     # noqa: E402
+from gfutilities.configuration import get_cfg, set_cfg     # noqa: E402
 
-# Point the reads the constructor makes at fakes.
-machine_mod.read_file = lambda attr, binary=False: 'hw_id=0x4c\nserial=1\nversion=0x2\nr5=0\nr6=0'
+# Point the reads the constructor makes at fakes: the PIC's ID word reads
+# PIC_ID[0] (an exception there is raised), every other read the head's
+# info.
+PIC_ID = ['19795']
+
+
+def _fake_read(attr, binary=False):
+    if attr.endswith('pic/id'):
+        if isinstance(PIC_ID[0], Exception):
+            raise PIC_ID[0]
+        return PIC_ID[0]
+    return 'hw_id=0x4c\nserial=1\nversion=0x2\nr5=0\nr6=0'
+
+
+machine_mod.read_file = _fake_read
 EVENTS = []
 machine_mod.send_wss_event = lambda q, action_id, event: EVENTS.append(event)
 machine_mod.generate_linear_puls = lambda x, y, dev: None
@@ -991,6 +1004,37 @@ class _MachineWake:
         if self.flag:
             return True
         return self._clock.run_to(self._clock.now + timeout, self)
+
+
+class IdentityTests(unittest.TestCase):
+
+    def setUp(self):
+        CNC.__init__()
+        SW.__init__()
+        COOL.__init__()
+        self.addCleanup(set_cfg, 'MACHINE.PIC_ID', get_cfg('MACHINE.PIC_ID'))
+        self.addCleanup(PIC_ID.__setitem__, 0, PIC_ID[0])
+
+    def test_the_start_reads_the_pic_id_for_the_settings_report(self):
+        # Another firmware build's PIC (0x4dac): its word is what the
+        # settings report's PCid carries. A configured pic_id overrides the
+        # read. One the start cannot read (a failed read, or one that is no
+        # number) is named and left unset, and the report carries its
+        # default.
+        set_cfg('MACHINE.PIC_ID', None)
+        PIC_ID[0] = '19884'
+        make_machine()
+        self.assertEqual(get_cfg('MACHINE.PIC_ID'), 0x4dac)
+        set_cfg('MACHINE.PIC_ID', '19795')
+        make_machine()
+        self.assertEqual(get_cfg('MACHINE.PIC_ID'), '19795')
+        for failed in (OSError(5, 'Input/output error'), ''):
+            with self.subTest(read=failed):
+                set_cfg('MACHINE.PIC_ID', None)
+                PIC_ID[0] = failed
+                with self.assertLogs(machine_mod.logger, 'WARNING'):
+                    make_machine()
+                self.assertIsNone(get_cfg('MACHINE.PIC_ID'))
 
 
 class RunLoopTests(unittest.TestCase):
