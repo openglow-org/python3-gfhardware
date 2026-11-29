@@ -162,7 +162,8 @@ class _CNC(object):
     @staticmethod
     def resume(steps: int):
         """Kernel resume/backtrack (UAPI 'resume'): negative = laser off,
-        run that many ticks backward and stop (preload model only);
+        run that many ticks backward and stop, a live feed on the same
+        terms as a preloaded job (refused past cnc/max_backtrack);
         positive = run forward, re-enable the laser after that many
         ticks; 0 = run forward without re-enabling the laser."""
         write_attr(SYSFS_GF_BASE + 'cnc/resume', int(steps))

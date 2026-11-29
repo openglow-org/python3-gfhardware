@@ -39,15 +39,21 @@ Each module runs in its own interpreter, as CI runs them, with a
   after the frame, and it fails closed. A head capture reads the lid before
   it lights the measuring laser. There is no setting to disable it.
 - **The client is a cooling-engine client, not a thermal writer.** It reports
-  its job state and enforces the published verdict. It writes the run fan
-  duties directly in exactly one case: the engine is provably gone while the
-  laser is armed.
+  its job state and enforces the published verdict. It writes the thermal
+  hardware itself in exactly one case: the verdict missing for
+  `VERDICT_FALLBACK_S` in an armed run (the engine gone with the laser hot).
+  Then, once per absence, it turns the loop heater off and writes the run
+  fan duties.
 - **The cloud client never installs factory firmware.** `update_check` is
   answered without the hand-off. `factory_reset` and `head_firmware_update`
   are refused.
-- **The latch unlocks after the verdict wait passes, immediately before
-  `cnc.run()`, never before the button wait.** Every wait before the run
-  keeps the latch locked.
+- **The latch unlocks after the verdict wait passes and before the button
+  wait.** The lock sets the hardware's button latch, and only a press taken
+  with the lock released clears it, so the press is asked for with the
+  latch unlocked. The verdict wait keeps the latch locked. From the unlock
+  to `cnc.run()`, the lid, the interlock loop, a timeout or a cancel locks
+  it again and cancels the print; a verdict that stops permitting fire
+  locks it too.
 - **A failed `streaming=1` write is fatal.** The write is read back; a
   live-fed run completes only when the feeder finished.
 - **A pulse body is checked for power-before-fire before it reaches the
