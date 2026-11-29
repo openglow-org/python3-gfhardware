@@ -454,8 +454,9 @@ def main() -> int:
                          'still holding /dev/glowforge?)')
         return 1
     # A camera home under the GRBL controller: the session leaves the
-    # button, the lid lamp and the rail to their owners, and locks the latch
-    # as its first write.
+    # button, the lid lamp and the rail to their owners, writes step
+    # settings only for a motion it plays, and locks the latch as its first
+    # write.
     machine.homing_session = True
     global _machine
     _machine = machine

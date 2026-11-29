@@ -240,6 +240,14 @@ PAUSE_TICKS_MAX = 30000
 # The longest backward run or lead the kernel's resume takes: its waypoint
 # counter is 28 bits wide.
 RESUME_STEPS_MAX = (1 << 28) - 1
+# The furthest the extra backward run reaches behind the first run's end
+# for the power byte a resume's lead must replay (_retrace): the 32 KiB of
+# history a live feed always keeps (the writer's retained gap). Such a run
+# plays in about 3.3 s at the 10 kHz print tick (a backward run plays at
+# least one byte a tick), well inside the wait for the kernel to idle, so
+# the run loop is back watching the lid and the loop soon after. A power
+# byte further back cancels the print at the pause, before any extra run.
+POWER_REACH_MAX = 32 * 1024
 
 # A print's warm-up and its rest, in seconds. The factory does both: a print
 # holds 3.05 s between configuring the run and starting it, and rests about
@@ -479,8 +487,15 @@ class Machine(BaseMachine):
     # under the GRBL controller, whose button lamp it is, with forgectrl
     # owning the lid lamp and the rail. The session writes no button lamp
     # and no lid lamp level; on the brokered device it writes no enable
-    # either, and starts only from an idle kernel.
+    # either, starts only from an idle kernel, and writes step settings only
+    # for a motion it plays.
     homing_session = False
+    # Whether each motion writes the step settings before its feed: a
+    # homing session on a device the GRBL controller handed over (_initialize).
+    _reset_at_motion = False
+    # Whether a retrace's backward runs stop on the lid and the interlock
+    # loop (_wait_backward_run): the run loop sets it from its own gating.
+    _retrace_lid_gated = True
 
     def __init__(self):
         # The thermal hardware (fans, pump, TEC, heater) is owned by the
@@ -1276,7 +1291,14 @@ class Machine(BaseMachine):
                                    'does not start' % state.name)
         if not self.homing_session:
             set_lid_led(MACHINE_SETTINGS['LLvl'].default)
-        cnc.reset()
+        # The step settings (cnc.reset()) of a session the GRBL controller
+        # handed the device to are written by each motion the service asks
+        # it to play, just before that motion's feed (_motion_locked): until
+        # then the machine holds the controller's, and the controller
+        # writes its own again when the session ends.
+        self._reset_at_motion = handed_over
+        if not handed_over:
+            cnc.reset()
         ZAxis.reset()
         if not self.homing_session:
             set_button_color(ButtonColor.OFF)
@@ -1474,6 +1496,10 @@ class Machine(BaseMachine):
             # job that cannot be loaded fails before the laser is ever armed.
             # Only a print fires: a motion's or a hunt's feed refuses any
             # FIRE byte before the ring. The lens joins the pulse path first.
+            if self._reset_at_motion:
+                # A homing session's step settings, written only for a
+                # motion it plays (_initialize).
+                cnc.reset()
             cnc.set_motor_lock('0')
             ZAxis.enable()
             ZAxis.set_current(ZCur.HIGH)
@@ -2001,17 +2027,25 @@ class Machine(BaseMachine):
         the retrace is
         sized to hold that lead and the overlap, the lead is what was
         retraced less the overlap, lengthened to what the window the resume
-        plays needs where it falls short. A window that needs more than was
-        retraced gets one more backward run, for the shortfall and the
-        overlap, with the point the beam comes back on by left where it
-        was; still short, refused, or longer than the history, it leaves no
-        safe lead. A history shorter than the lead or a refused backtrack
+        plays needs where it falls short. Every byte of the overlap plays
+        at the power its own place in the job sets: where the overlap holds
+        a power byte, the lead holds the last power byte before the beam
+        comes back on (_power_from). A window that needs more than was
+        retraced, or a lead that does not reach that power byte, gets one
+        more backward run, for the shortfall and the overlap and back to
+        that power byte (never further back than POWER_REACH_MAX behind
+        where the first run ended: a power byte further back leaves no safe
+        lead, and no extra run is asked for), with the point the beam comes
+        back on by left where it was; still short, refused, or longer than
+        the history, it leaves no safe lead. A history shorter than the lead or a refused backtrack
         gets one more read of the history and one more ask; a second, or a
         step rate or ramp that cannot be read, leaves no safe lead. So does
         a backward run that ended short of what it asked for (a stop another
         writer made under it) or whose end, or whose start, cannot be read:
         the lead would be sized for ground the run did not cover
-        (_short_backward_run).
+        (_short_backward_run). The lid and the interlock loop are watched
+        under every backward run, as under the run: an opening stops the
+        motion, cancels the job and leaves no lead (_wait_backward_run).
         """
         try:
             step_freq, ramp_rate = cnc.step_freq, cnc.ramp_rate
@@ -2055,16 +2089,19 @@ class Machine(BaseMachine):
                                'needs a %d-byte lead', retraced, step_freq, need)
                 continue
             if retraced < want:
-                logger.info('retracing %d ticks of the %d asked for; that is what '
+                logger.info('retracing %d bytes of the %d asked for; that is what '
                             'the ring still holds', retraced, want)
             if self._stopped_since_the_pass('a backward run'):
                 return True, None
             try:
                 cnc.resume(-retraced)
             except OSError as e:
-                logger.warning('backtrack of %d ticks refused (%s)', retraced, e)
+                logger.warning('backtrack of %d bytes refused (%s)', retraced, e)
                 continue
-            if not self._wait_kernel_idle():
+            idle = self._wait_backward_run()
+            if idle is None:
+                return True, None
+            if not idle:
                 return False, None
             # The window the resume really plays starts where the backward
             # run's deceleration ended. The beam comes back on no later than
@@ -2075,28 +2112,47 @@ class Machine(BaseMachine):
             need = self._lead_bytes(played, lead_min)
             room = retraced
             start = played
-            if need > room:
-                # The window needs more than was retraced: one more backward
+            # Where the lead must start for the overlap to play at its own
+            # power (_power_from); a point behind where this run ended takes
+            # one more backward run.
+            power_from = self._power_from(
+                start, start + self._beam_lead(start, room, need, overlap), stop_at)
+            if start - power_from > POWER_REACH_MAX:
+                logger.error('the overlap holds a power byte, and the last one before it is '
+                             '%d bytes behind the lead, past the %d a backward run may reach; '
+                             'the job cannot resume', start - power_from, POWER_REACH_MAX)
+                return True, None
+            if need > room or power_from < start:
+                # The window needs more than was retraced, or the lead holds
+                # no power byte to set the overlap's power: one more backward
                 # run, dark as every backward run is, for the shortfall and
-                # the overlap. The point the beam comes back on by stays
-                # where it was, and the window is sized again from where
-                # this run ended.
-                extra = need - room + overlap
+                # the overlap, and back to that power byte. The point the
+                # beam comes back on by stays where it was, and the window
+                # is sized again from where this run ended.
+                extra = max(need - room + overlap if need > room else 0, start - power_from)
                 try:
                     history = max(0, cnc.max_backtrack)
                 except (OSError, ValueError):
                     history = RESUME_STEPS_MAX
                 if extra <= history:
-                    logger.info('the resume needs a %d-byte lead and %d were retraced; '
-                                'retracing %d more', need, room, extra)
+                    if need > room:
+                        logger.info('the resume needs a %d-byte lead and %d were retraced; '
+                                    'retracing %d more', need, room, extra)
+                    else:
+                        logger.info('the overlap holds a power byte, and the last one '
+                                    'before it is %d bytes behind the lead; retracing '
+                                    '%d more', start - power_from, extra)
                     if self._stopped_since_the_pass('a backward run'):
                         return True, None
                     try:
                         cnc.resume(-extra)
                     except OSError as e:
-                        logger.warning('backtrack of %d ticks refused (%s)', extra, e)
+                        logger.warning('backtrack of %d bytes refused (%s)', extra, e)
                     else:
-                        if not self._wait_kernel_idle():
+                        idle = self._wait_backward_run()
+                        if idle is None:
+                            return True, None
+                        if not idle:
                             return False, None
                         further = self._played()
                         if self._short_backward_run(further, played - extra):
@@ -2108,17 +2164,14 @@ class Machine(BaseMachine):
                 logger.error('the resume needs a %d-byte lead and %d were retraced; '
                              'the job cannot resume', need, room)
                 return True, None
-            lead = max(room - overlap, need)
-            # A pause that landed inside an earlier resume's laser-off lead:
-            # the ground up to where that lead ended was cut before the
-            # earlier pause, so the beam stays off up to there again rather
-            # than cut it a second time. The lead may then pass the point
-            # this pause stopped at; all of that ground is cut already.
-            dark_to = getattr(self, '_dark_to', None)
-            if dark_to is not None and dark_to - start > lead:
+            lead = self._beam_lead(start, room, need, overlap)
+            if lead > max(room - overlap, need):
                 logger.info('the pause landed inside the last resume\'s laser-off lead; '
-                            'the lead runs %d bytes, to where that one ended', dark_to - start)
-                lead = dark_to - start
+                            'the lead runs %d bytes, to where that one ended', lead)
+            if self._power_from(start, start + lead, stop_at) < start:
+                logger.error('the overlap holds a power byte, and the lead does not reach '
+                             'the last one before it; the job cannot resume')
+                return True, None
             self._resume_from = start
             return True, lead
         logger.error('no backtrack the resume could lead out of was run; the job '
@@ -2162,6 +2215,46 @@ class Machine(BaseMachine):
             return True
         return False
 
+    def _beam_lead(self, start, room, need, overlap) -> int:
+        """The resume's laser-off lead from ``start``, in bytes: what was
+        retraced (``room``) less the overlap, lengthened to what the window
+        needs (``need``). A pause that landed inside an earlier resume's
+        laser-off lead: the ground up to where that lead ended was cut
+        before the earlier pause, so the beam stays off up to there again
+        rather than cut it a second time. The lead may then pass the point
+        this pause stopped at; all of that ground is cut already."""
+        lead = max(room - overlap, need)
+        dark_to = getattr(self, '_dark_to', None)
+        if dark_to is not None and dark_to - start > lead:
+            lead = dark_to - start
+        return lead
+
+    def _power_from(self, start, beam_on, stop_at):
+        """Where a resume's lead must start, as a payload offset, for every
+        byte of the overlap (``beam_on`` up to ``stop_at``, where the job
+        stopped) to play at the power its own place in the job sets:
+        ``start`` itself when the lead from there does.
+
+        A backward run applies no power byte and a resume keeps the duty in
+        force, so the resume starts at the duty the job stopped at; the
+        lead plays its power bytes forward, dark. So the overlap plays at
+        its own power when the lead holds a power byte (the last one before
+        ``beam_on`` is then the last the lead applies), or when the overlap
+        holds none (the duty the job stopped at is the one set before
+        ``beam_on``). Otherwise the bytes of the overlap before its first
+        power byte would play at the power the job stopped at, and the lead
+        must start at or before the last power byte before ``beam_on``. With
+        no feeder there is no record of the stream, and ``start`` stands."""
+        feeder = self._feeder
+        if feeder is None or beam_on >= stop_at:
+            return start
+        if not feeder.power_may_lie_in(beam_on, stop_at):
+            return start
+        at = feeder.power_before(beam_on)
+        if at is None or at >= start:
+            return start
+        return at
+
     def _lead_bytes(self, start, ticks: int) -> int:
         """Payload bytes a laser-off lead from offset ``start`` must count to
         last ``ticks`` ticks: from the feeder's count of the job's power
@@ -2183,7 +2276,7 @@ class Machine(BaseMachine):
         refused: the caller cancels."""
         if self._stopped_since_the_pass('the resume'):
             return False
-        logger.info('resuming (laser lead %d ticks)', lead)
+        logger.info('resuming (laser lead %d bytes)', lead)
         try:
             cnc.resume(lead)
         except OSError as e:
@@ -2376,6 +2469,54 @@ class Machine(BaseMachine):
             return False
         return True
 
+    def _wait_backward_run(self, timeout_s: float = 10.0):
+        """A retrace's backward run played out, watched as the run loop
+        watches a run: True once the kernel reports idle, False on a fault
+        or the timeout, and None when the lid or the interlock loop opened
+        under it or as it ended (a run gated on them, _retrace_lid_gated).
+        Then the job is ended as the run loop's own reaction ends it: the
+        latch locked, the stop written under a run still playing, the job
+        canceled; the caller ends the retrace with no resume."""
+        deadline = monotonic() + timeout_s
+        while monotonic() < deadline:
+            state = cnc.state
+            cooling_svc.tick()
+            if state is MachineState.IDLE:
+                # Read once more at the run's end: an opening as the run
+                # ends is taken here, before anything follows the run.
+                enclosure = self._retrace_enclosure()
+                if enclosure is not None:
+                    logger.warning('%s as the retrace\'s backward run ended', enclosure)
+                    self._running_action_cancelled = True
+                    self._latch_lock()
+                    return None
+                return True
+            if state is not MachineState.RUNNING:
+                return False
+            enclosure = self._retrace_enclosure()
+            if enclosure is not None:
+                logger.warning('%s during the retrace; stopping motion', enclosure)
+                self._running_action_cancelled = True
+                self._latch_lock()
+                self._own_stop()
+                self._wait_kernel_idle()
+                return None
+            sleep(.01)
+        return False
+
+    def _retrace_enclosure(self):
+        """'lid opened' / 'interlock opened' when the enclosure is open, or
+        has opened since the last take, under a retrace the lid gates
+        (_retrace_lid_gated); else None. The opening is taken before the
+        level is read, as the run loop takes it."""
+        if not self._retrace_lid_gated:
+            return None
+        edge = self._take_enclosure_edge()
+        enclosure = self._enclosure_open(self._sw_thread.all_switches())
+        if enclosure is None and edge:
+            enclosure = 'lid opened'    # opened and closed again between two reads
+        return enclosure
+
     def _wait_kernel_idle(self, timeout_s: float = 10.0) -> bool:
         """After a stop or a backtrack: True once the kernel reports idle
         (the controlled decel has played out), False on timeout/fault."""
@@ -2449,6 +2590,9 @@ class Machine(BaseMachine):
         more when it ends, and on its own interval in between.
         """
         _ring_room_reset()
+        # A retrace's backward runs are watched for the lid and the loop as
+        # this run is (_wait_backward_run).
+        self._retrace_lid_gated = lid_gated and not park
         # No resume's laser-off lead is owed yet (_retrace).
         self._dark_to = None
         self._resume_from = None

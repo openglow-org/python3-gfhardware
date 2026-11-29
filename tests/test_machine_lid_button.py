@@ -215,6 +215,9 @@ class FakeCNC:
         # next reads fail once each; and every unlock made while a backward
         # run still played.
         self.stream = None
+        # A backward run that ends on its waypoint, with no deceleration
+        # tail past it: the least any engine retraces (a case's choice).
+        self.exact_backward = False
         self.runs = []
         self._walking = None
         self.position_error = None
@@ -331,8 +334,9 @@ class FakeCNC:
             # end once the run is over; the history left to walk shrinks by
             # as much.
             steps_at = None if self.stream is None else step_positions(self.stream)
-            end = backward_end(steps_at, self.processed, -int(steps),
-                               self._step_freq, self.ramp_rate)
+            end = (self.processed + int(steps) if self.exact_backward
+                   else backward_end(steps_at, self.processed, -int(steps),
+                                     self._step_freq, self.ramp_rate))
             self.runs.append((self.processed, -int(steps), end))
             self._walking = (self.processed, end)
             self.backtrack_budget = max(0, self.backtrack_budget - (self.processed - end))
@@ -460,6 +464,13 @@ class FakeFeeder:
 
     def lead_bytes(self, start, ticks):
         """No count of the job's power bytes (the client falls back)."""
+        return None
+
+    def power_may_lie_in(self, lo, hi):
+        """A job of step bytes only: no power byte anywhere."""
+        return False
+
+    def power_before(self, end):
         return None
 
     @property
@@ -794,19 +805,24 @@ def counted_feeder(stream: bytes):
     return feeder
 
 
-def retrace_on(m, stream, stop, tick, ramp, budget=10 ** 6, feeder=None, acts=None, dark_to=None):
+def retrace_on(m, stream, stop, tick, ramp, budget=10 ** 6, feeder=None, acts=None, dark_to=None,
+               budgets=(), exact=False):
     """A retrace from ``stop`` of a job of ``stream``, at ``tick`` and
-    ``ramp``, with ``budget`` bytes of history (None: no readback): the fake
-    engine plays the job's bytes, the feeder has counted them, and any
-    backward run still playing has ended by the time this returns. ``acts``
-    are on_backward's; ``dark_to`` is where an earlier resume's lead ends."""
+    ``ramp``, with ``budget`` bytes of history (None: no readback; ``budgets``
+    answers the first reads in turn): the fake engine plays the job's bytes,
+    the feeder has counted them, and any backward run still playing has
+    ended by the time this returns. ``acts`` are on_backward's; ``dark_to``
+    is where an earlier resume's lead ends; ``exact`` ends every backward
+    run on its waypoint."""
     CNC.__init__()
     vars(CNC).pop('resume', None)
     CNC._step_freq, CNC.ramp_rate, CNC.backtrack_reads = tick, ramp, 1
+    CNC.exact_backward = exact
     if budget is None:
         CNC.max_backtrack_error = OSError(errno.ENOENT, 'ENOENT')
     else:
         CNC.backtrack_budget = budget
+    CNC.backtrack_budgets = list(budgets)
     CNC.processed, CNC.total, CNC.stream = stop, 10 ** 6, stream
     m._feeder = feeder or counted_feeder(stream)
     m._dark_to = dark_to                # None: a run's first pause; else an earlier lead's end
@@ -855,6 +871,9 @@ def on_backward(acts):
             CNC.fault_after = 1
         elif act == 'underrun':
             CNC.underrun_after = 1
+        elif act == 'lid opens':
+            CNC._reads_left = 3                 # the run plays on while the lid opens
+            SW._edge(InputSwitch.SW_DOORS, False)
     CNC.resume = wrapped
 
 
@@ -1343,6 +1362,84 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual(CNC.writes.count(('stop', 1)), 1)   # only the pause's stop
         self.assertEqual(job_events(), ['print:paused'])
 
+    def test_lid_open_under_the_retrace_stops_it_and_cancels(self):
+        # The pause's backward run is watched as the run is: the lid opens
+        # as it starts (open, or opened and closed again before the next
+        # read), and the motion is stopped under it, the latch locked
+        # first; or the lid opens as the run ends, and the latch is locked
+        # there. The job is canceled, nothing resumed or unlocked, and no
+        # pause reported.
+        def opens(steps):
+            SW._edge(InputSwitch.SW_DOORS, False)
+
+        def opens_and_closes(steps):
+            SW._edge(InputSwitch.SW_DOORS, False)
+            SW._edge(InputSwitch.SW_DOORS, True)
+
+        def opens_as_it_ends(steps):
+            CNC._reads_left = 1             # the run's next state read is its end
+            CNC.at_state_read = lambda: SW._edge(InputSwitch.SW_DOORS, False)
+        for name, at_backward, after in (
+                ('the lid open', opens, [('laser_latch', 1), ('stop', 1)]),
+                ('the lid opened and closed', opens_and_closes,
+                 [('laser_latch', 1), ('stop', 1)]),
+                ('the lid opening as the run ends', opens_as_it_ends, [('laser_latch', 1)])):
+            with self.subTest(name):
+                self.setUp()
+                clock = MachineClock(self, self.m)
+                resume = CNC.resume
+                self.addCleanup(vars(CNC).pop, 'resume', None)
+
+                def backward_then(steps, resume=resume, at_backward=at_backward):
+                    resume(steps)
+                    if steps < 0:
+                        at_backward(steps)
+                CNC.resume = backward_then
+                clock.press(0.05)
+                aborted = self.m._run_loop(pausable=True)
+                vars(CNC).pop('resume', None)
+                self.assertTrue(aborted)
+                self.assertTrue(self.m._running_action_cancelled)
+                w = CNC.writes
+                back = w.index(('resume', -2000))
+                self.assertEqual(w[back + 1:back + 1 + len(after)], after)
+                self.assertFalse([x for x in w if x[0] == 'resume' and x[1] > 0])
+                self.assertNotIn(('laser_latch', 0), w)
+                self.assertEqual(job_events(), [])
+
+    def test_a_run_the_lid_does_not_gate_retraces_and_resumes_with_the_lid_open(self):
+        # A hunt (not lid-gated) and a park ignore the lid: held on the
+        # cooling verdict, the backward run plays out under an open lid, no
+        # stop is written for it, and the job resumes when the hold lifts.
+        for name, kw in (('a hunt', {'lid_gated': False}), ('a park', {'park': True})):
+            with self.subTest(name):
+                self.setUp()
+                resume = CNC.resume
+                self.addCleanup(vars(CNC).pop, 'resume', None)
+
+                def lid_then_release(steps, resume=resume):
+                    resume(steps)
+                    if steps < 0:
+                        SW._edge(InputSwitch.SW_DOORS, False)
+                        COOL._hold = False          # the engine lifts its hold
+                    else:
+                        CNC._reads_left = CNC.run_reads = 2     # then the program ends
+                CNC.resume = lid_then_release
+                COOL.armed = True
+                COOL._hold = True                   # the engine holds the job
+                end = threading.Timer(3.0, lambda: setattr(CNC, '_reads_left', 1))
+                end.start()
+                try:
+                    self.m._run_loop(**kw)
+                finally:
+                    end.cancel()
+                    vars(CNC).pop('resume', None)
+                w = CNC.writes
+                back = w.index(('resume', -2000))
+                self.assertIn(('resume', 1950), w[back:])
+                self.assertNotIn(('stop', 1), w[back:])
+                self.assertFalse(self.m._running_action_cancelled)
+
     def test_service_cancel_while_paused(self):
         SW.press(delay=0.05)
         threading.Timer(0.4, lambda: setattr(self.m, '_running_action_cancelled', True)).start()
@@ -1522,12 +1619,14 @@ class RunLoopTests(unittest.TestCase):
             self.assertLess(CNC.writes[0][1], 0)             # the backward run, no resume
 
         class DenseFrom:
-            """A count of power bytes per block: 128 from block ``first`` on."""
-            def __init__(self, first):
+            """A record per block: ``value`` (the count 128, the first power
+            byte's offset 0, the last's 127) from block ``first`` on."""
+            def __init__(self, first, value=128):
                 self.first = first
+                self.value = value
 
             def __getitem__(self, block):
-                return 128 if block >= self.first else 0
+                return self.value if block >= self.first else 0
         with self.subTest('past 4 GiB of payload'):
             wrap = 1 << 32
             CNC.__init__()
@@ -1535,6 +1634,8 @@ class RunLoopTests(unittest.TestCase):
             CNC.stream = dense             # the bytes by counter value: the same phase
             feeder = counted_feeder(b'')
             feeder._power_counts = DenseFrom(wrap // 256)
+            feeder._power_first = DenseFrom(wrap // 256, 0)
+            feeder._power_last = DenseFrom(wrap // 256, 127)
             self.m._feeder = feeder
             # The engine 100 bytes into a chunk the ring took and the
             # feeder has yet to count, and the usual way round.
@@ -1584,6 +1685,116 @@ class RunLoopTests(unittest.TestCase):
             self.assertIsNone(lead)
             self.assertEqual([kind for kind, _ in CNC.writes], ['resume', 'resume'])
             self.assertTrue(all(n < 0 for _, n in CNC.writes))   # two backward runs
+
+    def test_every_byte_of_the_overlap_plays_at_its_own_power(self):
+        # A backward run applies no power byte and a resume keeps the duty
+        # in force (sdma.asm do_power; cnc.c cnc_backtrack, cnc_resume), so
+        # a resume starts at the duty the job stopped at, and its lead plays
+        # its own power bytes forward, dark. A cut at 20 since byte 1000,
+        # its power set to 100 at the stop less 20 bytes: inside the overlap,
+        # with no power byte in the plain lead. Each overlap byte must play
+        # at the power its own place sets (20 before the change, 100 after),
+        # never at the 100 the job stopped at, so one more backward run,
+        # dark, reaches the power byte at 1000 and the lead replays it: also
+        # where that run ends on its waypoint, the lead starting on the power
+        # byte itself. A second pause inside the last resume's lead comes
+        # back on where that lead ended, and the overlap is judged from
+        # there: holding the change, it takes the extra run; with the change
+        # before that lead's end (the lead replays it), it takes none. Where
+        # the window is short of what was retraced as well, the one extra
+        # run covers both. An overlap with no power byte costs nothing more. The
+        # job is canceled at the pause, dark, where the history is too short
+        # for that run, where the power byte lies further back than a
+        # backward run may reach (POWER_REACH_MAX: no long run is asked for,
+        # and the retrace returns to the run loop at once), and where a stop
+        # another writer makes under that run, or a fault there, ends it.
+        FIRE_STEP, LOW, HIGH = 0x11, 0x80 | 20, 0x80 | 100
+
+        def job(change_at, length=120000):
+            body = bytearray(bytes([STEP]) * 1000 + bytes([LOW]) + bytes([FIRE_STEP]) * length)
+            body[change_at] = HIGH
+            return bytes(body)
+
+        def last_power(stream, lo, hi):
+            for i in range(hi - 1, lo - 1, -1):
+                if stream[i] & 0x80:
+                    return stream[i] & 0x7f
+            return None
+
+        def wrong_bytes(stream, stop, start, lead):
+            """The overlap's FIRE bytes whose duty played (the last power
+            byte the resume replayed before them, else the one in force at
+            the stop) is not the duty their place in the job sets."""
+            return [x for x in range(start + lead, stop) if stream[x] == FIRE_STEP
+                    and (last_power(stream, start, x) or last_power(stream, 0, stop))
+                    != last_power(stream, 0, x)]
+        self.addCleanup(setattr, self.m, '_feeder', None)
+        stop = 7000
+        changed = job(stop - 20)
+        # At 28160 Hz, the window the resume plays short of what was
+        # retraced as well: power bytes (at the same 20) fill the block the
+        # first backward run ends in, to two bytes before its end, about
+        # half the block, and the window's count takes them to be inside
+        # it. The power byte is 2 bytes back and the shortfall over a hundred:
+        # the one extra run covers both.
+        fast = 20000
+        while True:
+            retrace_on(self.m, job(fast - 20, 40000), fast, 28160, 125000)
+            first_end = CNC.runs[0][2]
+            if 120 <= first_end % 256 <= 136:
+                break
+            fast += 37
+        short = bytearray(job(fast - 20, 40000))
+        base = first_end - first_end % 256
+        short[base:first_end - 1] = bytes([LOW]) * (first_end - 1 - base)
+        short = bytes(short)
+        for name, stream, at, tick, kw, runs in (
+                ('a power byte in the overlap', changed, stop, 10000, {}, 2),
+                ('the extra run ending on its waypoint', changed, stop, 10000, {'exact': True}, 2),
+                ("a second pause inside the last resume's lead", changed, stop, 10000,
+                 {'dark_to': stop - 200}, 2),
+                ("a second pause, the change before the last lead's end", job(6700), stop,
+                 10000, {'dark_to': 6800}, 1),
+                ('the window short as well', short, fast, 28160, {}, 2),
+                ('no power byte in the overlap', job(stop + 100), stop, 10000, {}, 1)):
+            with self.subTest(name):
+                ok, lead = retrace_on(self.m, stream, at, tick, 125000, **kw)
+                self.assertTrue(ok)
+                self.assertIsNotNone(lead)
+                start = CNC.processed
+                self.assertLess(start + lead, at)                # an overlap to judge
+                self.assertEqual(wrong_bytes(stream, at, start, lead), [])
+                self.assertEqual(len(CNC.runs), runs)
+                if kw.get('exact'):
+                    self.assertEqual(start, 1000)               # the lead starts on it
+        far = 300000
+        for name, stream, at, kw, want_ok in (
+                ('too little history for the extra run', changed, stop,
+                 {'budgets': [10 ** 6, 100]}, True),
+                ('a power byte further back than a backward run may reach',
+                 job(far - 20, far + 10000), far, {}, True),
+                ('a stop under the extra run', changed, stop, {'acts': {2: 'stopped short'}}, True),
+                ('a fault under the extra run', changed, stop, {'acts': {2: 'fault'}}, False)):
+            with self.subTest(name):
+                ok, lead = retrace_on(self.m, stream, at, 10000, 125000, **kw)
+                self.assertEqual(ok, want_ok)
+                self.assertIsNone(lead)
+                self.assertTrue(all(n < 0 for kind, n in CNC.writes if kind == 'resume'))
+                if at == far:
+                    self.assertEqual(CNC.writes, [('resume', -2000)])   # no extra run
+        with self.subTest('the lid opening under the extra run'):
+            # Watched as the run is: the latch locked, the motion stopped
+            # under the run, the job canceled, nothing unlocked or resumed.
+            self.addCleanup(SW.__init__)
+            self.m._running_action_cancelled = False
+            ok, lead = retrace_on(self.m, changed, stop, 10000, 125000,
+                                  acts={2: 'lid opens'})
+            self.assertTrue(ok)
+            self.assertIsNone(lead)
+            self.assertTrue(self.m._running_action_cancelled)
+            extra = [w for w in CNC.writes if w[0] == 'resume'][1]
+            self.assertEqual(CNC.writes[CNC.writes.index(extra) + 1:],
+                             [('laser_latch', 1), ('stop', 1)])
 
     def test_a_pause_key_outside_the_panels_range_takes_its_default(self):
         # forgectrl's settings take 500 to 30000 for both keys and show any
@@ -1970,11 +2181,14 @@ class InitializeTests(unittest.TestCase):
         self.m._initialize()
         self.assertEqual(CNC.writes[0], ('laser_latch', 1))
         self.assertEqual({w[0] for w in CNC.writes[1:4]}, {'lid_led', 'reset', 'z_reset'})
+        self.assertFalse(self.m._reset_at_motion)       # the cloud client's start wrote them
 
-    def test_a_homing_session_leaves_the_lamps_and_the_rail_alone(self):
+    def test_a_homing_session_leaves_the_lamps_the_rail_and_the_step_settings_alone(self):
         # A camera home under the GRBL controller: the button is the
         # controller's, the lid lamp and the rail forgectrl's, through its
-        # start, one motion it plays, and its cleanup's lamp.
+        # start, one motion it plays, and its cleanup's lamp. Its start
+        # leaves the controller's step settings standing: a motion the
+        # service asks for writes the session's own (FeederExitTests).
         self.handed_over()
         LEDS.pattern = 'breathe'            # a light this client would put back or out
         self.addCleanup(setattr, LEDS, 'pattern', None)
@@ -1986,6 +2200,8 @@ class InitializeTests(unittest.TestCase):
         self.assertEqual(LEDS.button_colors, [])
         self.assertNotIn('lid_led', [w[0] for w in CNC.writes])
         self.assertNotIn(('enable', 1), CNC.writes)
+        self.assertNotIn(('reset', 1), CNC.writes)
+        self.assertTrue(self.m._reset_at_motion)        # its motions write them
 
     def test_a_homing_session_run_by_hand_turns_the_rail_on(self):
         # No broker: the start's reset takes the rail down, and the session
@@ -3066,6 +3282,26 @@ class FeederExitTests(unittest.TestCase):
         # The driver is at its drive current before any feed and any run.
         self.assertLess(w.index(('z_current', 0)), w.index(('feeder_stop', 1)))
         self.assertEqual(w.count(('z_current', 0)), 1)
+
+    def test_a_homing_sessions_motion_writes_its_step_settings_before_its_feed(self):
+        # A session the GRBL controller handed the device to starts on the
+        # controller's step settings (InitializeTests); a motion the service
+        # asks it to play writes the session's own before its feed, and the
+        # cloud client's motions, whose start wrote them, do not.
+        patch = mock.patch.object(CNC, 'reset', lambda: CNC.writes.append(('reset', 1)))
+        patch.start()
+        self.addCleanup(patch.stop)
+        motion = {'id': 42, 'action_type': 'motion', 'motion_url': 'x'}
+        for session, resets in ((True, 1), (False, 0)):
+            with self.subTest(handed_over=session):
+                del CNC.writes[:]
+                self.m._reset_at_motion = session
+                SW.open_lid(delay=0.05)
+                self.m._motion_locked(motion, None)
+                w = CNC.writes
+                self.assertEqual(w.count(('reset', 1)), resets)
+                if resets:
+                    self.assertLess(w.index(('reset', 1)), w.index(('motor_lock', '0')))
 
     def test_a_stop_from_the_handler_during_the_load_starts_no_run(self):
         # SIGTERM's handler while the motion downloads: the kernel stopped

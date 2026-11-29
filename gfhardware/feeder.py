@@ -37,17 +37,20 @@ PENDING_MAX = 48 * 1024 * 1024
 _BACKOFF = (errno.ENOMEM, errno.EBUSY, errno.EAGAIN)
 
 # The pulse byte: bit 7 set is a laser power level; bit 7 clear is a step
-# byte, and its bit 4 is FIRE. The kernel resets the duty to about full on
-# every run, so a stream must carry a power byte before its first FIRE or
-# the first pulses fire at full power. The feeder refuses such a stream
-# before the FIRE byte reaches the ring.
+# byte, and its bit 4 is FIRE. The kernel resets the duty to zero at every
+# plain run start, so a stream must carry a power byte before its first
+# FIRE or its first pulses play at zero duty, not at the power the job
+# meant. The feeder refuses such a stream before the FIRE byte reaches the
+# ring.
 _POWER_BYTE = re.compile(rb'[\x80-\xff]')
 _FIRE_BYTE = re.compile(rb'[\x10-\x1f\x30-\x3f\x50-\x5f\x70-\x7f]')
 
 # The power bytes of everything written, counted per POWER_BLOCK payload
 # bytes. A power byte plays in the same tick as the step byte after it, so a
 # stretch of the job lasts as many ticks as it holds step bytes, not bytes:
-# what a pause needs to size its resume's laser-off lead in ticks.
+# what a pause needs to size its resume's laser-off lead in ticks. Each
+# block also keeps the offsets of its first and its last power byte, so a
+# pause can find a power byte its resume must replay (power_before).
 POWER_BLOCK = 256
 _POWER_FLAGS = bytes(1 if b & 0x80 else 0 for b in range(256))
 
@@ -97,6 +100,8 @@ class PulseFeeder:
         self._powered = False           # a power byte has been seen
         self._scanned = 0               # payload bytes checked so far
         self._power_counts = array('H')  # power bytes per POWER_BLOCK written
+        self._power_first = array('B')   # each block's first power byte's offset
+        self._power_last = array('B')    # each block's last power byte's offset
         self._indexed = 0               # payload bytes counted into it
 
     # -- state -----------------------------------------------------------
@@ -149,18 +154,70 @@ class PulseFeeder:
             off = 0
         return length
 
+    def power_before(self, end: int):
+        """The offset of a power byte before offset ``end``, or None when no
+        power byte lies before it. The last one before ``end`` where its
+        block's record pins it; where that block also holds power bytes at
+        or past ``end``, its first: a later one in the same block may lie
+        between, never one further on."""
+        counts, first, last = self._power_counts, self._power_first, self._power_last
+        block = min(end, self._indexed) - 1
+        if block < 0:
+            return None
+        block, off = divmod(block, POWER_BLOCK)
+        while block >= 0:
+            if counts[block]:
+                base = block * POWER_BLOCK
+                if last[block] <= off:
+                    return base + last[block]
+                if first[block] <= off:
+                    return base + first[block]
+            block -= 1
+            off = POWER_BLOCK - 1
+        return None
+
+    def power_may_lie_in(self, lo: int, hi: int) -> bool:
+        """Whether a power byte may lie in offsets ``lo`` to ``hi`` (not
+        included): False only where the record shows none does; a block
+        whose first power byte is before ``lo`` and whose last is at or past
+        ``hi`` counts as one that may."""
+        counts, first, last = self._power_counts, self._power_first, self._power_last
+        hi = min(hi, self._indexed)
+        if lo < 0 or hi <= lo:
+            return False
+        for block in range(lo // POWER_BLOCK, (hi - 1) // POWER_BLOCK + 1):
+            if counts[block]:
+                base = block * POWER_BLOCK
+                if base + last[block] >= lo and base + first[block] < hi:
+                    return True
+        return False
+
     def _index_power(self, chunk: bytes) -> None:
         """Count the power bytes of a chunk the ring took, per POWER_BLOCK of
-        the job's payload."""
+        the job's payload, with each block's first and last."""
         flags = chunk.translate(_POWER_FLAGS)
         pos = 0
         part = self._indexed % POWER_BLOCK
         if part:
             pos = min(POWER_BLOCK - part, len(flags))
-            self._power_counts[-1] += flags.count(1, 0, pos)
+            self._note_block(flags, 0, pos, part)
         for at in range(pos, len(flags), POWER_BLOCK):
-            self._power_counts.append(flags.count(1, at, at + POWER_BLOCK))
+            self._power_counts.append(0)
+            self._power_first.append(0)
+            self._power_last.append(0)
+            self._note_block(flags, at, min(at + POWER_BLOCK, len(flags)), 0)
         self._indexed += len(chunk)
+
+    def _note_block(self, flags: bytes, lo: int, hi: int, into: int) -> None:
+        """Add ``flags[lo:hi]``, which start ``into`` bytes into the last
+        block, to that block's count, first and last."""
+        count = flags.count(1, lo, hi)
+        if not count:
+            return
+        if not self._power_counts[-1]:
+            self._power_first[-1] = into + flags.find(1, lo, hi) - lo
+        self._power_last[-1] = into + flags.rfind(1, lo, hi) - lo
+        self._power_counts[-1] += count
 
     @property
     def error(self) -> Exception:
@@ -291,7 +348,7 @@ class PulseFeeder:
             offset = self._scanned + fire.start()
             self._error = PulseBodyError(
                 'laser fire at payload byte %d before any power byte: the first '
-                'pulses would fire at full power' % offset)
+                'pulses would play at zero duty, not at the job\'s power' % offset)
             logger.error('refusing the job: %s', self._error)
             return False
         if power is not None:

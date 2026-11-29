@@ -79,12 +79,6 @@ class _CNC(object):
     def enable():
         _CNC._command('enable')
 
-    @staticmethod
-    def halt():
-        """Immediate stop, no deceleration (emergency use only - steps may
-        be skipped at speed, so the position can no longer be trusted)."""
-        _CNC._command('halt')
-
     @property
     def button_latch(self) -> int:
         """The safing chain's button latch: 1 set (emission blocked until a

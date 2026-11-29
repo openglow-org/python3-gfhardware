@@ -13,8 +13,9 @@ device the feeder depends on.
 
 The feeder also makes the one check on a job's bytes on their way to the
 ring: a stream must carry a laser power byte before its first FIRE byte.
-The kernel resets the duty to about full on every run, so a stream that
-fires first would put its first pulses out at full power. The check runs
+The kernel resets the duty to zero at every plain run start, so a stream
+that fires first would play its first pulses at zero duty, not at the
+power the job meant. The check runs
 chunk by chunk as the bytes are read, so the offending byte never reaches
 the ring: before the run the job is refused; past the primed window the
 feed stops and the run ends on a starved ring.
@@ -426,6 +427,27 @@ class PulseBodyTests(unittest.TestCase):
         # after the one that opened their block, then 40 step bytes.
         self.assertEqual(feeder.lead_bytes(3840, 200), 210)
         self.assertIsNone(feeder.lead_bytes(3072, 2000))      # past what was written
+        # A power byte before an offset: the last one where its block pins
+        # it (a block's last, in the chunk that completed it too), else the
+        # first of a block that also holds them past the offset; none before
+        # the job's first. And whether one may lie in a span.
+        self.assertEqual(feeder.power_before(3072), 0)
+        self.assertEqual(feeder.power_before(3400), 3371)
+        self.assertEqual(feeder.power_before(4005), 4000)
+        self.assertEqual(feeder.power_before(4096), 4009)
+        self.assertIsNone(feeder.power_before(0))
+        self.assertFalse(feeder.power_may_lie_in(3372, 4000))
+        self.assertTrue(feeder.power_may_lie_in(3372, 4001))
+        self.assertTrue(feeder.power_may_lie_in(4005, 4006))   # inside a block's first to last
+        self.assertFalse(feeder.power_may_lie_in(4010, 4096))
+        feeder.stop()
+        # A block split across two chunks, with power bytes in both parts:
+        # its first stays the one the earlier chunk brought.
+        split = STEP * 50 + POWERED + STEP * 49 + POWERED + STEP * 155
+        feeder, ring = self._feed(split, chunk=100)
+        self.assertTrue(_wait(lambda: feeder.finished))
+        self.assertTrue(feeder.power_may_lie_in(40, 60))
+        self.assertEqual(feeder.power_before(60), 50)
         feeder.stop()
 
     def test_a_power_byte_first_is_accepted(self):
