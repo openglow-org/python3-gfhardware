@@ -12,9 +12,10 @@ lid chain bit 3, the HV_ENABLE readback bit 4, the remote-interlock loop
 bit 5. Machine._enclosure_open() reads them with their sense: the lid chain
 active is the lid closed, the interlock bit active is the loop open, and
 the HV_ENABLE readback opens nothing. A renumbered or inverted bit fails
-here. This is the agreement of the bit numbers, not a physical read. And a
+here. This is the agreement of the bit numbers, not a physical read. A
 switch device that is gone ends the client (its own SIGTERM) instead of a
-read loop retried for ever.
+read loop retried for ever. And a level read keeps an edge the reader has
+not read yet.
 
 Run:  PYTHONPATH=.:../Glowforge-Utilities python3 -m unittest tests.test_switch_bits
 """
@@ -106,6 +107,51 @@ class SwitchDeviceGoneTest(unittest.TestCase):
                     mon.join(timeout=3)
                 self.assertTrue(ended)
                 self.assertEqual(sent, [signal.SIGTERM])
+
+
+class SwitchLevelReadTest(unittest.TestCase):
+    """A level read keeps the edges the reader has not read yet. The kernel
+    drops the EV_SW events queued on the descriptor a level read (EVIOCGSW)
+    is made on (drivers/input/evdev.c: evdev_handle_get_val calls
+    __evdev_flush_queue); the fake device here does the same, per
+    descriptor."""
+
+    def test_a_level_read_between_an_edge_and_its_read_keeps_the_edge(self):
+        from unittest import mock
+        from gfhardware import switches
+
+        queues = {}
+        active = set()
+
+        def name(fd):
+            queues[fd] = []
+            return switches.SWITCH_DEVICE_NAME
+
+        def bits(fd, ev_type):
+            queues[fd] = [e for e in queues[fd] if e[2] != ev_type]
+            return sorted(active)
+
+        def read_many(fd):
+            got, queues[fd] = queues[fd], []
+            return got
+
+        def edge(code, val):
+            (active.add if val else active.discard)(code)
+            for q in queues.values():
+                q.extend([(1, 0, 5, code, val), (1, 0, 0, 0, 0)])
+
+        with tempfile.NamedTemporaryFile() as dev, \
+                mock.patch.multiple(switches.evdev, create=True, ioctl_EVIOCGNAME=name,
+                                    ioctl_EVIOCG_bits=bits, device_read_many=read_many):
+            active.add(InputSwitch.SW_DOORS.value)             # the lid closed
+            mon = switches.SwitchMonitor(dev.name, lambda e: None)
+            # a press, and the lid opening
+            for code, val in ((InputSwitch.SW_BUTTON, 1), (InputSwitch.SW_DOORS, 0)):
+                with self.subTest(code.name):
+                    edge(code.value, val)
+                    self.assertEqual(mon.all_switches()[code], bool(val))
+                    seen = [(e.code, e.val) for e in mon._input_dev.read() if e.type == 5]
+                    self.assertEqual(seen, [(code, bool(val))])
 
 
 if __name__ == '__main__':

@@ -173,6 +173,13 @@ class SwitchMonitor(Thread):
         :type event_handler: object
         """
         self._input_dev = InputDevice(input_dev)
+        # The levels are read through a descriptor of their own. A level
+        # read (EVIOCGSW) drops the switch events queued on the descriptor
+        # it is made on (the kernel's evdev_handle_get_val flushes that
+        # client's EV_SW queue), so made on the reader's descriptor it would
+        # lose an edge that has arrived and is not read yet: a button press,
+        # or the lid opening. Nothing reads this descriptor's own queue.
+        self._level_dev = InputDevice(input_dev)
         self.stop = False
         self._event_handler = event_handler
         # daemon: the blocking evdev read_loop must never keep the process
@@ -211,7 +218,7 @@ class SwitchMonitor(Thread):
         logger.debug('THREAD EXIT')
 
     def all_switches(self) -> dict:
-        return self._input_dev.switch_states()
+        return self._level_dev.switch_states()
 
 
 __all__ = ['SwitchMonitor', 'lid_closed']
