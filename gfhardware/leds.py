@@ -59,8 +59,8 @@ def _led_int(path: str):
 def button_pattern():
     """What the button shows: 'red' (forgectrl's flash: red pulsing, green
     and blue dark), 'breathe', 'white', 'off', 'other', or None when it
-    cannot be read. Solid white is nothing pulsing and every target at
-    255."""
+    cannot be read. Solid white is nothing pulsing and the targets at
+    ButtonColor.WHITE."""
     p, t = [], []
     for led in range(1, 4):
         p.append(_led_int(BUTTON_LED % led + 'pulse_on'))
@@ -71,7 +71,7 @@ def button_pattern():
         return 'red'
     if all(v > 0 for v in p):
         return 'breathe'
-    if all(v == 0 for v in p) and all(v == 255 for v in t):
+    if all(v == 0 for v in p) and tuple(t) == ButtonColor.WHITE.value:
         return 'white'
     if all(v == 0 for v in p) and all(v == 0 for v in t):
         return 'off'
@@ -79,12 +79,13 @@ def button_pattern():
 
 
 def set_button_breathe() -> None:
-    """Breathing white: a press is what the job waits for."""
+    """Breathing white: a press is what the job waits for. Each channel
+    swings between dark and its own level, so the white keeps its color."""
     for led in range(1, 4):
         write_attr(BUTTON_LED % led + 'pulse_on', 0)
         write_attr(BUTTON_LED % led + 'pulse_off', 0)
         write_attr(BUTTON_LED % led + 'speed', 12)
-        write_attr(BUTTON_LED % led + 'target', 200)
+        write_attr(BUTTON_LED % led + 'target', ButtonColor.WHITE.value[led - 1])
         write_attr(BUTTON_LED % led + 'pulse_on', 1800)
         write_attr(BUTTON_LED % led + 'pulse_off', 1800)
 

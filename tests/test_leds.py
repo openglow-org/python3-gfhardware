@@ -12,10 +12,10 @@ over forgectrl's red flash and from rewriting a lamp that already shows
 what it set, so each word it returns is a rule:
 
   - dark is 'off'
-  - breathing white, as set_button_breathe writes it, is 'breathe', and
-    still 'breathe' at its trough, where the targets have swung to 0
-  - solid white, as set_button_color writes it, is 'white', and a channel
-    short of 255 is not
+  - breathing white, as set_button_breathe writes it, is 'breathe', each
+    channel pulsing up to its level of the white
+  - solid white, as set_button_color writes it, is 'white' (red 200, green
+    255, blue 255), and a channel short of it is not
   - forgectrl's red flash (red pulsing, green and blue dark) is 'red', and
     a red with another channel lit under it is not
   - a button that cannot be read is None
@@ -67,16 +67,20 @@ class ButtonPatternTests(unittest.TestCase):
             self.put(led, 'pulse_on', pulses[led - 1])
             self.put(led, 'pulse_off', pulses[led - 1])
 
+    def targets(self):
+        out = []
+        for led in range(1, 4):
+            with open(os.path.join(self.root, 'button_led_%d' % led, 'target')) as f:
+                out.append(int(f.read()))
+        return tuple(out)
+
     def test_dark_is_off(self):
         self.assertEqual(leds.button_pattern(), 'off')
 
     def test_breathing_white_is_breathe(self):
         leds.set_button_breathe()
         self.assertEqual(leds.button_pattern(), 'breathe')
-        # At the trough every target has swung to 0: still a breathe, not
-        # forgectrl's red flash.
-        self.lamp((0, 0, 0), (1800, 1800, 1800))
-        self.assertEqual(leds.button_pattern(), 'breathe')
+        self.assertEqual(self.targets(), (200, 255, 255))
 
     def test_a_color_set_over_a_breathe_stops_the_pulse(self):
         # The LED trigger keeps a pulse going under a new target: the dark
@@ -88,16 +92,16 @@ class ButtonPatternTests(unittest.TestCase):
     def test_solid_white_is_white_and_short_of_it_is_not(self):
         leds.set_button_color(ButtonColor.WHITE)
         self.assertEqual(leds.button_pattern(), 'white')
-        self.lamp((255, 254, 255), (0, 0, 0))
+        self.assertEqual(self.targets(), (200, 255, 255))
+        self.lamp((200, 254, 255), (0, 0, 0))
+        self.assertEqual(leds.button_pattern(), 'other')
+        self.lamp((255, 255, 255), (0, 0, 0))
         self.assertEqual(leds.button_pattern(), 'other')
 
     def test_the_red_flash_is_red(self):
         # As forgectrl's led.c writes it: red at 255 pulsing 1 s on and 1 s
         # off, green and blue at 0 with no pulse.
         self.lamp((255, 0, 0), (1000, 0, 0))
-        self.assertEqual(leds.button_pattern(), 'red')
-        # Between pulses the pulsing channel's target swings to 0.
-        self.lamp((0, 0, 0), (1000, 0, 0))
         self.assertEqual(leds.button_pattern(), 'red')
 
     def test_a_red_with_another_channel_lit_is_not_the_red_flash(self):

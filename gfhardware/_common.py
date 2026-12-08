@@ -32,7 +32,7 @@ Temperature = namedtuple('Temperature', ['raw', 'C', 'F'])
 
 class ButtonColor(Enum):
     OFF = (0, 0, 0)
-    WHITE = (255, 255, 255)
+    WHITE = (200, 255, 255)
     RED = (255, 0, 0)
     PINK = (255, 0, 128)
     MAGENTA = (255, 0, 255)
