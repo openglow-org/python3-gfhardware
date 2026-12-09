@@ -118,6 +118,12 @@ VERDICT_FALLBACK_S = 1.0
 # clear the laser's button latch (a lid that opened and closed again faster
 # than any read, after the press): then the print is canceled.
 PRESS_AGAIN_MAX = 2
+# How long the cooling engine may take to acknowledge a print's armed
+# window once the press is taken: the fans' grace (cool_fan_grace_s,
+# default 15 s, 0 to 120; a value outside that falls back) plus this
+# margin, the GRBL controller's budget.
+FAN_GRACE_DEFAULT_S = 15.0
+ACK_MARGIN_S = 5.0
 # The lights the client shows on the button: breathing white asks for a
 # press, solid white is the job going, solid amber is a hold a press does
 # not end. Each solid's color, and what the cooling report calls each light
@@ -533,6 +539,10 @@ class Machine(BaseMachine):
         # back over a closed verdict, and the arm's overall bound.
         self._press_again: bool = False
         self._arm_until = None
+        # Whether the cooling engine has acknowledged this print's armed
+        # window: until it has, the press is asked for without it
+        # (_press_refusal) and it is waited for after the press (_ack_wait).
+        self._ack_seen: bool = False
         self._motion_stats: dict = {}
         self._fault_up = None       # the fault the service has heard is holding the print
         self._feeder = None
@@ -660,6 +670,30 @@ class Machine(BaseMachine):
             return '%s, the armed window not acknowledged' % (v.get('verdict') or 'no verdict name')
         return None
 
+    def _press_refusal(self, v) -> Union[str, None]:
+        """Why a verdict lets no press be asked for, or None. The press is
+        asked for on a verdict that is on file and permits fire. The
+        engine's acknowledgment of the armed window (armed) comes once the
+        fans are up, some seconds after the session opens, and the press is
+        not kept waiting for it: it is waited for after the press
+        (_ack_wait), ahead of the first fire. Once the engine has given it,
+        a verdict without it refuses the press as a closed one does."""
+        why = self._first_fire_refusal(v)
+        if why is None:
+            self._ack_seen = True
+        elif not self._ack_seen and v is not None and v.get('fire_ok'):
+            return None
+        return why
+
+    @staticmethod
+    def _ack_budget_s() -> float:
+        """How long the engine's acknowledgment is waited for after the
+        press: the shared cool_fan_grace_s plus ACK_MARGIN_S."""
+        grace_s = _conf_float('cool_fan_grace_s', FAN_GRACE_DEFAULT_S)
+        if not (math.isfinite(grace_s) and 0.0 <= grace_s <= 120.0):
+            grace_s = FAN_GRACE_DEFAULT_S
+        return grace_s + ACK_MARGIN_S
+
     @staticmethod
     def _ack_waits(v: dict) -> bool:
         """Whether a fault waits for its Acknowledge on the control panel:
@@ -776,7 +810,7 @@ class Machine(BaseMachine):
         cleared the hardware's button latch. A lid that opened and closed
         again faster than any read after the press set it again. Then the
         latch is locked and the press asked for again (_arm_for_the_press:
-        the verdict waited out locked, then the latch unlocked) and
+        a hold waited out locked, then the latch unlocked) and
         the warm-up held again after it, up to PRESS_AGAIN_MAX times; a latch
         that stays set, or cannot be read, cancels the print with the latch
         locked."""
@@ -790,7 +824,7 @@ class Machine(BaseMachine):
                 break
             logger.warning('the press did not reach the laser; asking for the press again')
             self._press_live = False
-            # Locked again first, as every arm starts: the verdict is waited
+            # Locked again first, as every arm starts: a hold is waited
             # out with the latch locked (_verdict_wait).
             self._latch_lock()
             self._arm_for_the_press(msg)
@@ -830,9 +864,12 @@ class Machine(BaseMachine):
         return timeout_s
 
     def _arm_for_the_press(self, msg: dict) -> None:
-        """A print's arm, from the open armed session to the press: the
+        """A print's arm, from the open armed session to the press: a
         cooling hold waited out with the latch locked, the latch unlocked,
-        the press asked for.
+        the press asked for, and the engine's acknowledgment of the armed
+        window waited for once the press is taken (_ack_wait). With no hold
+        standing the press is asked for at once, as the GRBL controller
+        asks for it.
 
         A verdict that stops permitting fire, or goes missing, while the
         button is being waited for does not cancel the print: the operator
@@ -844,7 +881,8 @@ class Machine(BaseMachine):
         button's own timeout plus the hold's bound, whatever the number of
         trips. The lid, the interlock loop, a cancel, a timeout and a
         pending Acknowledge cancel as they do in either wait. Returns with
-        the press taken (latch unlocked) or the print canceled (locked).
+        the press taken and the armed window acknowledged (latch unlocked)
+        or the print canceled (locked).
         """
         self._arm_until = None
         self._verdict_wait()
@@ -874,6 +912,8 @@ class Machine(BaseMachine):
                 self._arm_until = monotonic() + self._button_timeout_s() + self._hold_max_s()
             self._press_again = False
             self._button_wait(msg)
+            if not self._running_action_cancelled and not self._press_again:
+                self._ack_wait()
             if self._running_action_cancelled or not self._press_again:
                 break
             self._verdict_wait(until=self._arm_until, lost_grace_s=VERDICT_STALL_GRACE_S)
@@ -889,14 +929,15 @@ class Machine(BaseMachine):
         never clears leaves it locked. Bounded by cloud_hold_max_s; the lid,
         the interlock loop, a service cancel, and a verdict that goes
         missing end it the way they end the button wait: latch locked,
-        disarmed, job canceled.
+        disarmed, job canceled. The button is solid amber while the wait
+        waits; a verdict that is clean at the first look shows nothing.
 
-        The engine's own armed flag is required before the verdict
-        counts as clean. Until the engine has seen the armed report and
-        applied the run airflow, the verdict on file is the one it
-        computed for the idle session before the arm, and at idle
-        nothing is wrong - so it says fire is fine while the fans are
-        still at their idle duty.
+        A verdict with no hold that permits fire passes. The engine's
+        acknowledgment of the armed window (armed: the run airflow up) is
+        not waited for here until the engine has given it once: it comes
+        some seconds after the session opens, and is waited for after the
+        press (_ack_wait), ahead of the first fire. A wait entered after
+        the engine gave it and took it back waits for it again.
 
         ``until`` ends the wait earlier than its own bound (the arm's
         overall bound, _arm_for_the_press). ``lost_grace_s`` is how long a
@@ -911,8 +952,7 @@ class Machine(BaseMachine):
         abort = None
         told = False
         lost_since = None
-        # Solid amber: the print waits on the engine, and a press does nothing.
-        self._lamp_show('amber', 'cooling')
+        amber = False
         while True:
             self._liveness()
             v = cooling_svc.verdict()
@@ -927,7 +967,9 @@ class Machine(BaseMachine):
             elif v is None and monotonic() - lost_since >= lost_grace_s:
                 abort = 'cooling verdict lost'
             elif (v is not None and not v.get('hold', True) and v.get('fire_ok')
-                    and v.get('armed')):
+                    and (v.get('armed') or not self._ack_seen)):
+                if v.get('armed'):
+                    self._ack_seen = True
                 break
             elif v is not None and self._ack_waits(v):
                 abort = 'a fault waits for its Acknowledge on the control panel'
@@ -937,6 +979,11 @@ class Machine(BaseMachine):
                     abort = 'held %.0f s' % max_s if until is None else 'held past the wait for the press'
             if abort is not None:
                 break
+            if not amber:
+                # Solid amber: the print waits on the engine, and a press
+                # does nothing.
+                amber = True
+                self._lamp_show('amber', 'cooling')
             self._lamp_keep('amber')
             if v is None:
                 # Missing inside its grace: neither clean nor lost yet.
@@ -967,9 +1014,65 @@ class Machine(BaseMachine):
         elif named is not None:
             logger.info('cooling verdict clean after %s', named)
 
+    def _ack_wait(self) -> None:
+        """After the press, before the warm-up: the cooling engine's
+        acknowledgment of the armed window, which the first fire waits for.
+
+        The press is asked for as soon as the verdict permits fire, so the
+        acknowledgment may still be on its way when the press is taken. It
+        is given the fans' grace plus ACK_MARGIN_S from the press
+        (_ack_budget_s); a window still unacknowledged then cancels the
+        print. The latch is unlocked here, the button solid white: the lid,
+        the interlock loop and a cancel end the print as they do in the
+        warm-up. A verdict that stops permitting fire, goes missing, or
+        takes back an acknowledgment it gave does not end it: nothing has
+        started, so the latch is locked, the button stops showing white,
+        and _press_again has the caller wait the verdict out and ask for
+        the press again (_arm_for_the_press).
+        """
+        budget_s = self._ack_budget_s()
+        deadline = monotonic() + budget_s
+        again = None
+        while True:
+            self._liveness()
+            if self._running_action_cancelled:
+                abort = 'canceled'
+            else:
+                abort = self._enclosure_open(self._sw_thread.all_switches())
+                if abort is None and self._take_enclosure_edge():
+                    abort = 'lid opened'    # opened and closed again between two reads
+            if abort is not None:
+                break
+            v = cooling_svc.verdict()
+            again = self._first_fire_refusal(v)
+            if again is None:
+                self._ack_seen = True
+                return
+            if v is None or not v.get('fire_ok') or self._ack_seen:
+                break
+            again = None
+            if monotonic() > deadline:
+                abort = 'not acknowledged by the cooling engine in %.0f s' % budget_s
+                break
+            self._lamp_keep('white')
+            self._run_wake.wait(.1)
+            self._run_wake.clear()
+        self._lamp_show('off')
+        if abort is not None:
+            logger.warning('the armed window: %s - relocking the laser', abort)
+            self._latch_lock()
+            cooling_svc.set_armed(False)
+            self._running_action_cancelled = True
+        else:
+            logger.warning('the cooling verdict stopped permitting fire after the press '
+                           '(%s) - relocking the laser; the press is asked for again '
+                           'once it clears', again)
+            self._latch_lock()
+            self._press_again = True
+
     def _button_wait(self, msg: dict) -> None:
-        # The wait runs with the armed session open, the cooling verdict
-        # passed and the latch unlocked by the caller: the hardware's own
+        # The wait runs with the armed session open, no cooling hold
+        # standing and the latch unlocked by the caller: the hardware's own
         # button latch is set by the lock and cleared only by a press taken
         # with the lock released, so the press is asked for (the button
         # breathes) only once it can count. It is bounded and supervised
@@ -979,9 +1082,9 @@ class Machine(BaseMachine):
         # an opened lid or interlock loop ends it. Timeout, lid, interlock
         # and cloud cancel all lock the latch and disarm before returning.
         # A verdict that stops permitting fire, withdraws the engine's
-        # acknowledgment of the armed window (armed false: the airflow no
-        # longer proven, or the machine's button reserved for a prompt on the
-        # control panel), or goes missing, ends the wait too, within one
+        # acknowledgment of the armed window (armed false after it was
+        # given: the airflow no longer proven; an acknowledgment still to
+        # come ends nothing, _press_refusal), or goes missing, ends the wait too, within one
         # pass, so the latch is not left unlocked under a closed gate; but
         # it does not end the print, which nobody has pressed for yet: the
         # button stops asking, the latch is locked, and _press_again tells
@@ -1019,7 +1122,7 @@ class Machine(BaseMachine):
             if monotonic() > deadline:
                 abort = 'timed out'
                 break
-            again = self._first_fire_refusal(cooling_svc.verdict())
+            again = self._press_refusal(cooling_svc.verdict())
             if again is not None:
                 break
             if self._button_pressed:
@@ -1713,7 +1816,8 @@ class Machine(BaseMachine):
             # outright: nothing would warm the loop or watch its limits. A
             # standing hold (the coolant under the floor, a hot loop) is
             # waited out before the button is asked for, once the armed
-            # session is open and the engine is working on it.
+            # session is open and the engine is working on it; with none
+            # standing the button is asked for at once.
             v0 = cooling_svc.verdict()
             if v0 is None:
                 logger.error('no cooling verdict; the print cannot arm')
@@ -1732,18 +1836,21 @@ class Machine(BaseMachine):
                 # cannot be read: no arm, no unlock.
                 self._running_action_cancelled = True
             else:
-                # The armed session opens and the cooling hold is waited
+                # The armed session opens and a cooling hold is waited
                 # out with the latch still locked. Only then is the latch
                 # unlocked and the press asked for: the lock sets the
                 # hardware's own button latch, and only a press taken
                 # with the lock released clears it. The press is the
-                # operator's last act before fire. From the unlock to the
+                # operator's last act before fire, and the engine's
+                # acknowledgment of the armed window (the run airflow up)
+                # is waited for after it. From the unlock to the
                 # run, the lid, the interlock loop, a timeout or a cancel
                 # locks the latch again, disarms and cancels the print. A
                 # verdict that stops permitting fire locks it too: before
                 # the press the verdict is waited out and the press asked
                 # for again (_arm_for_the_press); after it, in the warm-up
                 # or at the run's start, the print is canceled.
+                self._ack_seen = False
                 cooling_svc.set_armed(True)
                 self._arm_for_the_press(msg)
             if not self._running_action_cancelled:

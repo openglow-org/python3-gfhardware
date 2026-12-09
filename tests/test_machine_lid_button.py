@@ -3590,6 +3590,61 @@ class FeederExitTests(unittest.TestCase):
         # (BUTTON): the press it asks for, at 0.35, arms nothing.
         self._go_around(COOL.reserve_button, COOL.release_button)
 
+    def test_the_press_is_asked_for_ahead_of_the_acknowledgment_and_the_run_waits_for_it(self):
+        # The engine acknowledges the armed window at 0.4 s (the fans up).
+        # The press is asked for at once, with the latch unlocked; taken
+        # at 0.05, it starts nothing until the acknowledgment is on file.
+        self._warm_up_of(0)
+        self.feed_completes = True
+        CNC.xy_steps = (0, 0)
+        CNC.run_reads = 3
+        self._lamp_into_the_writes()
+        COOL.ack = False
+        self.m._ack_seen = True             # the print before this one was acknowledged
+        clock = MachineClock(self, self.m)
+        seen = []
+        clock.at(0.05, lambda: seen.append((CNC.latch, [w for w in CNC.writes if w[0] == 'lamp'])))
+        clock.press(0.05)
+        clock.at(0.3, lambda: seen.append(('run', 1) in CNC.writes))
+        clock.at(0.4, lambda: setattr(COOL, 'ack', True))
+        self.m._motion_locked(self._print(), None)
+        self.assertEqual(seen, [(0, [('lamp', 'breathe')]), False],
+                         'asked for at once and unlocked; no run ahead of the acknowledgment')
+        self.assertFalse(self.m._running_action_cancelled)
+        self.assertEqual(CNC.starts, [('run', 0, 0)])
+        self.assertEqual(self._breathing_while_locked(), [])
+
+    def test_a_hold_raised_after_the_press_is_waited_out_and_the_press_asked_again(self):
+        # A warm-up the engine decides on once the armed session is open:
+        # the press at 0.05 is taken ahead of the acknowledgment, the
+        # verdict holds from 0.2 to 0.6, and the press that counts is the
+        # one at 1.0.
+        self._warm_up_of(0)
+        self.feed_completes = True
+        CNC.xy_steps = (0, 0)
+        CNC.run_reads = 3
+        self._lamp_into_the_writes()
+        COOL.ack = False
+        clock = MachineClock(self, self.m)
+        held = []
+        clock.press(0.05)
+        clock.at(0.2, lambda: (setattr(COOL, '_fire_ok', False), setattr(COOL, 'name', 'WARMUP')))
+        clock.at(0.45, lambda: held.append(
+            (CNC.latch, self.m._running_action_cancelled, COOL.armed,
+             [w for w in CNC.writes if w[0] == 'lamp'][-1])))
+        clock.at(0.6, lambda: (setattr(COOL, '_fire_ok', True), setattr(COOL, 'name', 'OK'),
+                               setattr(COOL, 'ack', True)))
+        clock.at(0.95, lambda: held.append(('run', 1) in CNC.writes))
+        clock.press(1.0)
+        self.m._motion_locked(self._print(), None)
+        self.assertEqual(held[:1], [(1, False, True, ('lamp', 'amber'))],
+                         'under the hold: locked, not canceled, still armed, the button amber')
+        self.assertEqual(held[1:], [False], 'the press taken ahead of the hold started nothing')
+        self.assertFalse(self.m._running_action_cancelled)
+        self.assertEqual(CNC.starts, [('run', 0, 0)])
+        self.assertEqual(self._breathing_while_locked(), [])
+        self.assertEqual(CNC.writes.count(('lamp', 'breathe')), 2, 'asked for the press twice')
+
     def _warm_up_of(self, seconds):
         set_cfg('MOTION.WARM_UP_DELAY', str(seconds))
         set_cfg('MOTION.COOL_DOWN_DELAY', '0')
@@ -4172,9 +4227,9 @@ class FeederExitTests(unittest.TestCase):
 
     # -- a live feed that did not land, or did not finish -----------------
     def test_a_live_feed_that_cannot_be_declared_cancels_before_the_run(self):
-        # The button: amber while the verdict is read, breathing for the
-        # press, solid white after it, dark once the print is canceled; the
-        # cooling report says each.
+        # The button: breathing for the press from the arm's start (no
+        # hold stands, so no amber), solid white after it, dark once the
+        # print is canceled; the cooling report says each.
         self.declare_error = OSError('streaming=1 did not land')
         CNC.xy_steps = (0, 0)
         del LEDS.button_colors[:]
@@ -4185,9 +4240,8 @@ class FeederExitTests(unittest.TestCase):
         self.assertEqual(CNC.latch, 1, 'the latch, unlocked for the press, is locked again')
         self.assertFalse(COOL.armed)
         self._assert_feeder_stopped_before_the_park()
-        self.assertEqual(LEDS.button_colors,
-                         [ButtonColor.AMBER, 'breathe', ButtonColor.WHITE, ButtonColor.OFF])
-        self.assertEqual(COOL.lamps, [('wait', 'cooling'), ('press', 'arm'), ('run', ''), ('off', '')])
+        self.assertEqual(LEDS.button_colors, ['breathe', ButtonColor.WHITE, ButtonColor.OFF])
+        self.assertEqual(COOL.lamps, [('press', 'arm'), ('run', ''), ('off', '')])
 
     def test_a_live_fed_run_that_ends_with_bytes_unfed_is_canceled(self):
         # The kernel went idle with the feeder still holding part of the
@@ -6539,7 +6593,9 @@ class VerdictHoldTests(unittest.TestCase):
 
 class VerdictWaitTests(unittest.TestCase):
     """Before the run: a print armed under a hold (WARMUP, COLD) waits for
-    the engine to release it; only an absent engine refuses to arm."""
+    the engine to release it; only an absent engine refuses to arm. The
+    engine's acknowledgment of the armed window is waited for after the
+    press."""
 
     def setUp(self):
         CNC.__init__()
@@ -6588,10 +6644,12 @@ class VerdictWaitTests(unittest.TestCase):
         self.assertEqual(COOL.lamps, [('wait', 'cooling')])
 
     def test_a_clean_verdict_does_not_wait(self):
+        # Nor does it show the wait's amber.
         COOL.armed = True
         clock = MachineClock(self, self.m)
         self.m._verdict_wait()
         self.assertEqual(clock.elapsed, 0)
+        self.assertEqual(COOL.lamps, [])
 
     def test_an_unacknowledged_arm_does_not_start_the_run(self):
         """The verdict must answer this armed session, not the idle one
@@ -6599,29 +6657,71 @@ class VerdictWaitTests(unittest.TestCase):
         and the only thing missing is the engine's acknowledgment that it
         took the job and put the fans on the run profile. Starting on
         that verdict is what puts the beam on the work with idle
-        airflow, so the wait must hold and then refuse."""
-        self.m._hold_max_s = lambda: 0.3
-        COOL.armed = True
-        COOL.ack = False
-        clock = MachineClock(self, self.m)
-        self.m._verdict_wait()
-        self.assertGreaterEqual(clock.elapsed, 0.3)
-        self.assertTrue(self.m._running_action_cancelled)
-        self.assertIn(('laser_latch', 1), CNC.writes)
-        self.assertFalse(COOL.armed)
+        airflow: the press may be asked for on it, and the wait after
+        the press must hold and then refuse."""
+        for name, absent in (('armed false', ()), ('armed absent', ('armed',))):
+            with self.subTest(name):
+                self.setUp()
+                self.m._ack_budget_s = lambda: 0.3
+                COOL.armed = True
+                COOL.ack = False
+                COOL.absent = absent
+                clock = MachineClock(self, self.m)
+                self.m._verdict_wait()
+                self.assertEqual(clock.elapsed, 0, 'the press is not kept waiting for it')
+                self.assertFalse(self.m._running_action_cancelled)
+                self.m._ack_wait()
+                self.assertGreaterEqual(clock.elapsed, 0.3)
+                self.assertTrue(self.m._running_action_cancelled)
+                self.assertIn(('laser_latch', 1), CNC.writes)
+                self.assertFalse(COOL.armed)
 
-    def test_the_wait_ends_when_the_engine_takes_the_job(self):
-        """The acknowledgment arriving late is the ordinary case: the
-        engine sees the armed report on its next tick. The run starts
+    def test_the_wait_after_the_press_ends_when_the_engine_takes_the_job(self):
+        """The acknowledgment arriving after the press is the ordinary
+        case: the fans take some seconds to come up. The run starts
         then, and not before."""
         COOL.armed = True
         COOL.ack = False
         clock = MachineClock(self, self.m)
         clock.at(0.3, lambda: setattr(COOL, 'ack', True))
-        self.m._verdict_wait()
+        self.m._ack_wait()
         self.assertGreaterEqual(clock.elapsed, 0.3)
         self.assertFalse(self.m._running_action_cancelled)
+        self.assertFalse(self.m._press_again)
         self.assertNotIn(('laser_latch', 1), CNC.writes)
+
+    def test_an_acknowledgment_taken_back_after_the_press_asks_for_the_press_again(self):
+        # Given once and gone at the press: locked at once, the print not
+        # canceled, the armed session still open.
+        COOL.armed = True
+        COOL.ack = False
+        self.m._ack_seen = True
+        clock = MachineClock(self, self.m)
+        self.m._ack_wait()
+        self.assertEqual(clock.elapsed, 0)
+        self.assertTrue(self.m._press_again)
+        self.assertFalse(self.m._running_action_cancelled)
+        self.assertEqual(CNC.latch, 1)
+        self.assertTrue(COOL.armed)
+
+    def test_the_lid_ends_the_wait_after_the_press(self):
+        COOL.armed = True
+        COOL.ack = False
+        clock = MachineClock(self, self.m)
+        clock.at(0.2, lambda: (SW._edge(InputSwitch.SW_DOORS, False),
+                               SW._edge(InputSwitch.SW_DOOR1, False)))
+        self.m._ack_wait()
+        self.assertLess(clock.elapsed, 0.2 + 0.3)
+        self.assertTrue(self.m._running_action_cancelled)
+        self.assertIn(('laser_latch', 1), CNC.writes)
+        self.assertFalse(COOL.armed)
+
+    def test_the_wait_after_the_press_is_the_fan_grace_and_a_margin(self):
+        for conf, want in ((2.0, 7.0), (0.0, 5.0), (-1.0, 20.0), (500.0, 20.0), (float('nan'), 20.0)):
+            with self.subTest(cool_fan_grace_s=conf):
+                machine_mod._conf_float = lambda key, default, conf=conf: (
+                    conf if key == 'cool_fan_grace_s' else default)
+                self.assertEqual(self.m._ack_budget_s(), want)
 
     def test_the_lid_ends_the_wait(self):
         COOL._fire_ok = False
@@ -6652,12 +6752,11 @@ class VerdictWaitTests(unittest.TestCase):
         self.assertTrue(self.m._running_action_cancelled)
         self.assertIn(('laser_latch', 1), CNC.writes)
 
-    def test_a_verdict_without_hold_fire_ok_or_armed_does_not_start_the_run(self):
-        # An absent hold reads as a hold, and an absent fire_ok or armed
-        # as false. The rest of the document reads clean, and the wait
-        # still runs out its bound and cancels the job with the latch
-        # locked.
-        for key in ('hold', 'fire_ok', 'armed'):
+    def test_a_verdict_without_hold_or_fire_ok_does_not_start_the_run(self):
+        # An absent hold reads as a hold, and an absent fire_ok as false.
+        # The rest of the document reads clean, and the wait still runs
+        # out its bound and cancels the job with the latch locked.
+        for key in ('hold', 'fire_ok'):
             with self.subTest(absent=key):
                 self.setUp()
                 self.m._hold_max_s = lambda: 0.2
