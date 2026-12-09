@@ -58,9 +58,9 @@ def _led_int(path: str):
 
 def button_pattern():
     """What the button shows: 'red' (forgectrl's flash: red pulsing, green
-    and blue dark), 'breathe', 'white', 'off', 'other', or None when it
-    cannot be read. Solid white is nothing pulsing and the targets at
-    ButtonColor.WHITE."""
+    and blue dark), 'breathe', 'white', 'amber', 'off', 'other', or None
+    when it cannot be read. Solid white and solid amber are nothing pulsing
+    and the targets at ButtonColor.WHITE and ButtonColor.AMBER."""
     p, t = [], []
     for led in range(1, 4):
         p.append(_led_int(BUTTON_LED % led + 'pulse_on'))
@@ -73,6 +73,8 @@ def button_pattern():
         return 'breathe'
     if all(v == 0 for v in p) and tuple(t) == ButtonColor.WHITE.value:
         return 'white'
+    if all(v == 0 for v in p) and tuple(t) == ButtonColor.AMBER.value:
+        return 'amber'
     if all(v == 0 for v in p) and all(v == 0 for v in t):
         return 'off'
     return 'other'

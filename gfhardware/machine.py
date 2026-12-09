@@ -118,6 +118,12 @@ VERDICT_FALLBACK_S = 1.0
 # clear the laser's button latch (a lid that opened and closed again faster
 # than any read, after the press): then the print is canceled.
 PRESS_AGAIN_MAX = 2
+# The lights the client shows on the button: breathing white asks for a
+# press, solid white is the job going, solid amber is a hold a press does
+# not end. Each solid's color, and what the cooling report calls each light
+# (cooling_svc.set_lamp).
+LAMP_COLOR = {'off': ButtonColor.OFF, 'white': ButtonColor.WHITE, 'amber': ButtonColor.AMBER}
+LAMP_REPORT = {'off': 'off', 'breathe': 'press', 'white': 'run', 'amber': 'wait'}
 # What the app says about a held print rides on the fault reported just ahead of
 # print:paused. A hold with no fault here reads as a plain pause in the app.
 HOLD_FAULTS = {
@@ -672,10 +678,25 @@ class Machine(BaseMachine):
             send_wss_event(self._q_msg_tx, None, 'fault:%s:set' % want)
             self._fault_up = want
 
+    def _lamp_show(self, lamp: str, why: str = '') -> None:
+        """Show a light on the button ('off', 'breathe', 'white' or 'amber')
+        and give the cooling report what it says (LAMP_REPORT) and why. In a
+        homing session the button is the GRBL controller's: nothing is shown
+        or reported."""
+        if self.homing_session:
+            return
+        if lamp == 'breathe':
+            set_button_breathe()
+        else:
+            set_button_color(LAMP_COLOR[lamp])
+        cooling_svc.set_lamp(LAMP_REPORT[lamp], why)
+
     def _lamp_keep(self, want: str) -> None:
-        """The lamp put back if something wrote over it (forgectrl's red
-        flash leaves the button dark when it ends), once a second, never over
-        the red itself."""
+        """The lamp ('off', 'breathe', 'white' or 'amber') put back if
+        something wrote over it (forgectrl's red flash leaves the button dark
+        when it ends), once a second, never over the red itself."""
+        if self.homing_session:
+            return
         now = monotonic()
         if now < getattr(self, '_lamp_next', 0.0):
             return
@@ -686,7 +707,7 @@ class Machine(BaseMachine):
         if want == 'breathe':
             set_button_breathe()
         else:
-            set_button_color(ButtonColor.WHITE if want == 'white' else ButtonColor.OFF)
+            set_button_color(LAMP_COLOR[want])
 
     def _fault_clear(self) -> None:
         """A fault left set stays on the machine's record at the service."""
@@ -779,7 +800,7 @@ class Machine(BaseMachine):
         self._latch_lock()
         cooling_svc.set_armed(False)
         self._running_action_cancelled = True
-        set_button_color(ButtonColor.OFF)
+        self._lamp_show('off')
 
     @staticmethod
     def _pause_ticks() -> tuple:
@@ -890,6 +911,8 @@ class Machine(BaseMachine):
         abort = None
         told = False
         lost_since = None
+        # Solid amber: the print waits on the engine, and a press does nothing.
+        self._lamp_show('amber', 'cooling')
         while True:
             self._liveness()
             v = cooling_svc.verdict()
@@ -914,6 +937,7 @@ class Machine(BaseMachine):
                     abort = 'held %.0f s' % max_s if until is None else 'held past the wait for the press'
             if abort is not None:
                 break
+            self._lamp_keep('amber')
             if v is None:
                 # Missing inside its grace: neither clean nor lost yet.
                 self._run_wake.wait(.1)
@@ -939,7 +963,7 @@ class Machine(BaseMachine):
             self._latch_lock()
             cooling_svc.set_armed(False)
             self._running_action_cancelled = True
-            set_button_color(ButtonColor.OFF)
+            self._lamp_show('off')
         elif named is not None:
             logger.info('cooling verdict clean after %s', named)
 
@@ -974,7 +998,7 @@ class Machine(BaseMachine):
         again = None
         self._button_pressed = False
         self._run_wake.clear()
-        set_button_breathe()
+        self._lamp_show('breathe', 'arm')
         logger.info('waiting for button')
         abort = None
         # The press is delivered as an edge by the switch thread; the level
@@ -1013,7 +1037,9 @@ class Machine(BaseMachine):
             self._run_wake.wait(.1)
             self._run_wake.clear()
         # The press is taken (or the wait is over): the button stops asking.
-        set_button_color(ButtonColor.OFF)
+        # A press taken shows solid white until the run; a wait over without
+        # one leaves the button dark.
+        self._lamp_show('white' if abort is None and again is None else 'off')
         if abort is not None:
             logger.warning('button wait %s - relocking the laser', abort)
             self._latch_lock()
@@ -1178,7 +1204,7 @@ class Machine(BaseMachine):
         crashes): stop motion, lock the laser latch, extinguish the head
         emitters, drop the pulse-device registration, and last put the
         button out, so a wait or a run that ended in an exception does not
-        leave it breathing or white. Past this process, under forgectrl's
+        leave it lit. Past this process, under forgectrl's
         broker its reap stops motion, locks the latch and writes head/safe
         (the measuring laser and the UV LED off); standalone, the device's
         final close locks the latch, and its dead man's switch stops a
@@ -1241,12 +1267,15 @@ class Machine(BaseMachine):
 
     def _lamp_off(self) -> None:
         """The button dark, where the light on it is this client's: its
-        breathing white or its solid white, or a button that cannot be
-        read. forgectrl's red flash and its setup lights are not this
-        client's to put out, and in a homing session no light on the button
-        is."""
-        if not self.homing_session and button_pattern() in (None, 'breathe', 'white'):
+        breathing white, its solid white or its solid amber, or a button that
+        cannot be read. forgectrl's red flash and its setup lights are not
+        this client's to put out, and in a homing session no light on the
+        button is. The cooling report says the client's light is off."""
+        if self.homing_session:
+            return
+        if button_pattern() in (None, 'breathe', 'white', 'amber'):
             set_button_color(ButtonColor.OFF)
+        cooling_svc.set_lamp(LAMP_REPORT['off'])
 
     @staticmethod
     def _safe_steps(what: str, steps) -> None:
@@ -1300,8 +1329,7 @@ class Machine(BaseMachine):
         if not handed_over:
             cnc.reset()
         ZAxis.reset()
-        if not self.homing_session:
-            set_button_color(ButtonColor.OFF)
+        self._lamp_show('off')
         if not handed_over:
             self._enable()
         # A client stopped mid-hold (the fail tiers restart it) could not reset
@@ -1750,6 +1778,10 @@ class Machine(BaseMachine):
                     self._running_action_cancelled = True
                     self._latch_lock()
                     cooling_svc.set_armed(False)
+        if msg['action_type'] == 'print' and self._running_action_cancelled:
+            # A print that does not reach its run leaves the button dark,
+            # whatever of its light was up (the solid white after the press).
+            self._lamp_off()
         if not self._running_action_cancelled:
             progress = None
             if msg['action_type'] == 'print':
@@ -1959,8 +1991,9 @@ class Machine(BaseMachine):
                     self._latch_lock()
                     cooling_svc.set_armed(False)
                     self._running_action_cancelled = True
-                    set_button_color(ButtonColor.OFF)
+                    self._lamp_show('off')
                     return seconds - remaining
+                self._lamp_keep('white')
             elif self._shutting_down:
                 # The process is going down: the rest of the cool-down is
                 # the engine's own end of session.
@@ -2637,7 +2670,7 @@ class Machine(BaseMachine):
                 self._latch_lock()
                 cooling_svc.set_armed(False)
                 self._running_action_cancelled = True
-                set_button_color(ButtonColor.OFF)
+                self._lamp_show('off')
                 return True
         else:
             # A run that never fires starts locked, whatever lock state it
@@ -2647,8 +2680,7 @@ class Machine(BaseMachine):
             # run's were forgotten at its press, and one since then is the
             # run's to take on its first pass.
             self._forget_enclosure_edges()
-        if not self.homing_session:
-            set_button_color(ButtonColor.WHITE)
+        self._lamp_show('white')
         self._button_edges = 0
         self._run_wake.clear()
         if park and self._shutting_down:
@@ -2667,8 +2699,7 @@ class Machine(BaseMachine):
             self._latch_lock()
             cooling_svc.set_armed(False)
             self._running_action_cancelled = True
-            if not self.homing_session:
-                set_button_color(ButtonColor.OFF)
+            self._lamp_show('off')
             return True
         if not park and self._stopped_since_the_pass('the run'):
             # The last look before the run start: a stop that landed since
@@ -2679,8 +2710,7 @@ class Machine(BaseMachine):
             if lit:
                 cooling_svc.set_armed(False)
             self._running_action_cancelled = True
-            if not self.homing_session:
-                set_button_color(ButtonColor.OFF)
+            self._lamp_show('off')
             return True
         cnc.run()
         # Wait for state transition
@@ -2692,7 +2722,7 @@ class Machine(BaseMachine):
         resume_lead = 0
         aborted = False
         paused = False
-        lamp_now = 'white'
+        lamp_now = ('white', '')
         # Feed watchdog state: the last progress seen from the feeder and
         # when, whether the job is being held for it, and how many times it
         # has had to be.
@@ -2728,8 +2758,8 @@ class Machine(BaseMachine):
         # press after that is taken under the lock, which the hardware
         # ignores: it re-arms the session, and the latch is unlocked once
         # the engine acknowledges the new window with a verdict that permits
-        # fire (rearming); the button then breathes, and the second press
-        # resumes. The re-armed wait has the same grace.
+        # fire (rearming); the button breathes from the grace to the second
+        # press, which resumes. The re-armed wait has the same grace.
         disarm_s = self._disarm_s() if lit and pausable else None
         grace_at = None
         disarmed = False
@@ -2789,22 +2819,27 @@ class Machine(BaseMachine):
                         ('write the run airflow', cooling_svc.fallback_airflow),
                     ))
             # The button says what the job is doing: solid white while it
-            # moves, breathing while a press would resume it, dark while
+            # moves; breathing while a press would resume it, and through the
+            # whole of a pause past the grace (the press that re-arms, the
+            # wait for the engine, the press that resumes); solid amber while
             # the engine or the feed holds it (a press under a cooling hold
-            # does not resume). It never breathes with the latch locked: a
-            # press taken then would not count.
-            lamp = ('breathe' if (rearm or (paused and not v_hold)) and not verdict_latched
-                    else 'off' if paused or verdict_held or feed_held else 'white')
+            # does not resume). Outside a pause past the grace it never
+            # breathes with the latch locked: a press taken then would not
+            # count.
+            if (((rearm or (paused and not v_hold)) and not verdict_latched)
+                    or (paused and (disarmed or rearming))):
+                lamp = ('breathe', 'pause')
+            elif paused or verdict_held or feed_held:
+                lamp = ('amber', 'feed' if feed_held else 'cooling')
+            else:
+                lamp = ('white', '')
             if self.homing_session:
                 pass                        # the GRBL controller's lamp, not the session's
             elif lamp != lamp_now:
                 lamp_now = lamp
-                if lamp == 'breathe':
-                    set_button_breathe()
-                else:
-                    set_button_color(ButtonColor.OFF if lamp == 'off' else ButtonColor.WHITE)
+                self._lamp_show(*lamp)
             else:
-                self._lamp_keep(lamp)
+                self._lamp_keep(lamp[0])
             if state is MachineState.UNDERRUN:
                 # A live-fed ring went dry mid-run. The stop was instant, so
                 # steps were skipped at speed: the position is not to be
@@ -2900,8 +2935,8 @@ class Machine(BaseMachine):
             # The armed window's grace (disarm_s): a print that stands paused,
             # or re-armed and waiting for its press, with the session armed
             # is locked and disarmed once the grace has run, and stays
-            # paused, dark. A cancel, the lid and the interlock loop end it
-            # as they end any pause (above).
+            # paused, breathing for the press that re-arms it. A cancel, the
+            # lid and the interlock loop end it as they end any pause (above).
             if disarm_s is not None and (paused or rearm) and not disarmed:
                 if grace_at is None:
                     grace_at = monotonic() + disarm_s
@@ -3273,8 +3308,7 @@ class Machine(BaseMachine):
                     self._running_action_cancelled = True
                     self._ended_outside = True
                 aborted = True
-        if not self.homing_session:
-            set_button_color(ButtonColor.OFF)
+        self._lamp_show('off')
         self._fault_clear()
         if progress is not None:
             # Where the job actually ended, whether that is the end of the

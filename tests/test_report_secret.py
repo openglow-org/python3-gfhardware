@@ -98,9 +98,9 @@ class ReporterTests(unittest.TestCase):
 
     def _one_pass(self, svc):
         """One pass of the reporter's timer, then its parting report."""
-        def sleep(s):
+        def wait(timeout=None):
             svc.stop = True
-        with mock.patch.object(coolsvc.time, 'sleep', sleep):
+        with mock.patch.object(svc._wake, 'wait', wait):
             svc.run()
 
     def test_while_armed_the_timer_reports_only_on_a_fresh_heartbeat(self):

@@ -33,6 +33,9 @@ Temperature = namedtuple('Temperature', ['raw', 'C', 'F'])
 class ButtonColor(Enum):
     OFF = (0, 0, 0)
     WHITE = (200, 255, 255)
+    # The cloud client shows it solid while the cooling verdict or the pulse
+    # feed holds a print; forgectrl's blinking amber is the same color.
+    AMBER = (255, 110, 0)
     RED = (255, 0, 0)
     PINK = (255, 0, 128)
     MAGENTA = (255, 0, 255)

@@ -16,6 +16,8 @@ what it set, so each word it returns is a rule:
     channel pulsing up to its level of the white
   - solid white, as set_button_color writes it, is 'white' (red 200, green
     255, blue 255), and a channel short of it is not
+  - solid amber, as set_button_color writes it, is 'amber' (red 255, green
+    110, blue 0); forgectrl's blinking amber is not
   - forgectrl's red flash (red pulsing, green and blue dark) is 'red', and
     a red with another channel lit under it is not
   - a button that cannot be read is None
@@ -97,6 +99,11 @@ class ButtonPatternTests(unittest.TestCase):
         self.assertEqual(leds.button_pattern(), 'other')
         self.lamp((255, 255, 255), (0, 0, 0))
         self.assertEqual(leds.button_pattern(), 'other')
+
+    def test_solid_amber_is_amber(self):
+        leds.set_button_color(ButtonColor.AMBER)
+        self.assertEqual(leds.button_pattern(), 'amber')
+        self.assertEqual(self.targets(), (255, 110, 0))
 
     def test_the_red_flash_is_red(self):
         # As forgectrl's led.c writes it: red at 255 pulsing 1 s on and 1 s

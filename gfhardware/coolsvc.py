@@ -9,7 +9,7 @@ import logging
 import os
 import re
 import time
-from threading import Thread, Lock
+from threading import Event, Thread, Lock
 from urllib import parse, request
 
 from gfhardware._common import LOGGER_NAME, SYSFS_GF_BASE, write_file
@@ -48,6 +48,10 @@ _DIRECT = request.build_opener(request.ProxyHandler({}))
 FALLBACK_AIRFLOW = (('head/air_assist_pwm', '1023'),
                     ('thermal/exhaust_pwm', '65535'),
                     ('thermal/intake_pwm', '43278'))
+# What the button's light says, as the report names it (lamp), and why it
+# says it (why). forgectrl renders them; the client sends the ones it shows.
+LAMP_STATES = ('off', 'press', 'run', 'wait', 'act', 'alarm')
+LAMP_WHYS = ('', 'arm', 'pause', 'cooling', 'feed')
 
 # The job's operating envelope, as far as this machine carries it to the
 # engine: the pulse-header tags that bound a gate the engine has or is
@@ -108,8 +112,9 @@ class CoolingService(Thread):
     https://docs.forgefirm.org/technical/forgefirm/cooling-engine/).
 
     The engine owns the thermal hardware - fan/pump/TEC/heater profiles,
-    over-temp policy - for every controller mode. This client reports job state (mode, armed, and the per-job
-    run fan duties from the pulse header) level-triggered at ~1 Hz, and
+    over-temp policy - for every controller mode. This client reports job state (mode, armed, the per-job
+    run fan duties from the pulse header, and what the button's light says)
+    level-triggered at ~1 Hz, and
     reads the engine's published verdict on the fire path, treating a
     missing or stale verdict file as fire-blocked.
     """
@@ -126,6 +131,10 @@ class CoolingService(Thread):
         self._mode = 'idle'
         self._profile = {}
         self._limits = {}
+        # The light's (lamp, why), once the client has shown one; a change
+        # wakes the reporter thread, so it is sent without the next period.
+        self._lamp = None
+        self._wake = Event()
         port = os.getenv('FORGECTRL_PORT', '80')
         self._url = 'http://127.0.0.1:%s/cool/state' % port
         # The report channel is the running controller's alone: the
@@ -149,6 +158,18 @@ class CoolingService(Thread):
             self.tick()             # the arm is the action thread's own beat
         self.armed = bool(armed)
         self.report()
+
+    def set_lamp(self, lamp: str, why: str = '') -> None:
+        """What the button's light says (LAMP_STATES) and why (LAMP_WHYS),
+        riding every report from here on. A change is sent by the reporter
+        thread at once; the caller, often the run loop, never waits on it."""
+        if lamp not in LAMP_STATES or why not in LAMP_WHYS:
+            raise ValueError('lamp %r, why %r' % (lamp, why))
+        with self._lock:
+            changed = self._lamp != (lamp, why)
+            self._lamp = (lamp, why)
+        if changed:
+            self._wake.set()
 
     # Per-job run fan profile, fed from the pulse-header keys by the
     # MACHINE_SETTINGS map (AArd/EFrd/IFrd). The engine falls back to
@@ -203,6 +224,8 @@ class CoolingService(Thread):
                 params = {'mode': self._mode, 'armed': int(self.armed)}
                 params.update(self._profile)
                 params.update(self._limits)
+                if self._lamp is not None:
+                    params['lamp'], params['why'] = self._lamp
             try:
                 _DIRECT.open(
                     request.Request('%s?%s' % (self._url, parse.urlencode(params)),
@@ -228,11 +251,14 @@ class CoolingService(Thread):
 
     def run(self):
         while not self.stop:
+            # Cleared before the report: a light set while it is on the wire
+            # wakes the next one.
+            self._wake.clear()
             # While armed, the control loop's heartbeat gates this timer's
             # report: a hung loop goes silent to the engine.
             if self._alive():
                 self.report()
-            time.sleep(REPORT_PERIOD_S)
+            self._wake.wait(REPORT_PERIOD_S)
         # Parting report: the shutdown path set idle/disarmed before
         # stopping the reporter, so the engine hears the final state even
         # if those direct reports raced a restart.
@@ -277,4 +303,4 @@ class CoolingService(Thread):
 cooling_svc = CoolingService()
 
 __all__ = ['cooling_svc', 'CoolingService', 'limits_from_header', 'LIMIT_TAGS',
-           'INERT_LIMIT_TAGS']
+           'INERT_LIMIT_TAGS', 'LAMP_STATES', 'LAMP_WHYS']

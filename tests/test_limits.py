@@ -82,7 +82,7 @@ class ReportTests(unittest.TestCase):
         self.patcher.stop()
 
     def params(self):
-        return dict(parse.parse_qsl(self.urls[-1].split('?', 1)[1]))
+        return dict(parse.parse_qsl(self.urls[-1].split('?', 1)[1], keep_blank_values=True))
 
     def test_limits_ride_every_report_with_the_profile(self):
         self.svc.profile_exhaust(65535)
@@ -108,6 +108,47 @@ class ReportTests(unittest.TestCase):
         self.svc.clear_limits()
         self.svc.report()
         self.assertNotIn('coolant_max_c', self.params())
+
+    def test_the_light_rides_every_report_once_shown(self):
+        self.svc.report()
+        self.assertNotIn('lamp', self.params())
+        self.svc.set_lamp('press', 'arm')
+        self.svc.report()
+        self.svc.report()
+        self.assertEqual((self.params()['lamp'], self.params()['why']), ('press', 'arm'))
+        self.svc.set_lamp('run')
+        self.svc.report()
+        self.assertEqual((self.params()['lamp'], self.params()['why']), ('run', ''))
+        # A word outside the vocabulary is refused, and the reports keep
+        # the light they carry.
+        for lamp, why in (('blink', ''), ('run', 'lid')):
+            with self.assertRaises(ValueError):
+                self.svc.set_lamp(lamp, why)
+        self.svc.report()
+        self.assertEqual((self.params()['lamp'], self.params()['why']), ('run', ''))
+
+    def test_a_change_of_light_is_reported_without_waiting_for_the_period(self):
+        # The reporter's period is long here: a changed light is sent at
+        # once, by the reporter thread; the same light again sends nothing.
+        self.addCleanup(setattr, coolsvc, 'REPORT_PERIOD_S', coolsvc.REPORT_PERIOD_S)
+        coolsvc.REPORT_PERIOD_S = 60.0
+        self.svc.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not self.urls and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.svc.set_lamp('wait', 'cooling')
+            while len(self.urls) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len(self.urls), 2)
+            self.assertEqual(self.params()['lamp'], 'wait')
+            self.svc.set_lamp('wait', 'cooling')
+            time.sleep(0.2)
+            self.assertEqual(len(self.urls), 2)
+        finally:
+            self.svc.stop = True
+            self.svc._wake.set()
+            self.svc.join(5.0)
 
     def test_the_armed_window_rides_every_report(self):
         # The engine acknowledges an armed window only from the report.
