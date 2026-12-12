@@ -48,9 +48,10 @@ _DIRECT = request.build_opener(request.ProxyHandler({}))
 FALLBACK_AIRFLOW = (('head/air_assist_pwm', '1023'),
                     ('thermal/exhaust_pwm', '65535'),
                     ('thermal/intake_pwm', '43278'))
-# What the button's light says, as the report names it (lamp), and why it
-# says it (why). forgectrl renders them; the client sends the ones it shows.
-LAMP_STATES = ('off', 'press', 'run', 'wait', 'act', 'alarm')
+# What the job is doing, as the report names it (lamp), and why (why).
+# forgectrl writes the button's light from them; the client sends the ones
+# it says.
+LAMP_STATES = ('off', 'press', 'run', 'wait', 'act', 'alarm', 'resume', 'armed')
 LAMP_WHYS = ('', 'arm', 'pause', 'cooling', 'feed')
 
 # The job's operating envelope, as far as this machine carries it to the

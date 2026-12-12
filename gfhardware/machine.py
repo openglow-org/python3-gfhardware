@@ -124,12 +124,15 @@ PRESS_AGAIN_MAX = 2
 # margin, the GRBL controller's budget.
 FAN_GRACE_DEFAULT_S = 15.0
 ACK_MARGIN_S = 5.0
-# The lights the client shows on the button: breathing white asks for a
-# press, solid white is the job going, solid amber is a hold a press does
-# not end. Each solid's color, and what the cooling report calls each light
-# (cooling_svc.set_lamp).
-LAMP_COLOR = {'off': ButtonColor.OFF, 'white': ButtonColor.WHITE, 'amber': ButtonColor.AMBER}
-LAMP_REPORT = {'off': 'off', 'breathe': 'press', 'white': 'run', 'amber': 'wait'}
+# What the client says its job is doing, and the cooling report's word for
+# each (cooling_svc.set_lamp): forgectrl writes the button's light from the
+# word, and the client never touches the LED. 'breathe' asks for the press
+# that arms the laser and starts or continues the print, 'armed' is the
+# print from that press on, 'blink' is a print paused inside its armed
+# session that a press resumes, 'white' is a move with the laser not armed,
+# 'amber' is a hold a press does not end.
+LAMP_REPORT = {'off': 'off', 'breathe': 'press', 'armed': 'armed', 'blink': 'resume',
+               'white': 'run', 'amber': 'wait'}
 # What the app says about a held print rides on the fault reported just ahead of
 # print:paused. A hold with no fault here reads as a plain pause in the app.
 HOLD_FAULTS = {
@@ -713,35 +716,12 @@ class Machine(BaseMachine):
             self._fault_up = want
 
     def _lamp_show(self, lamp: str, why: str = '') -> None:
-        """Show a light on the button ('off', 'breathe', 'white' or 'amber')
-        and give the cooling report what it says (LAMP_REPORT) and why. In a
-        homing session the button is the GRBL controller's: nothing is shown
-        or reported."""
+        """Say what the job is doing (a key of LAMP_REPORT) and why, with the
+        cooling report. In a homing session the lamp is the GRBL
+        controller's: nothing is reported."""
         if self.homing_session:
             return
-        if lamp == 'breathe':
-            set_button_breathe()
-        else:
-            set_button_color(LAMP_COLOR[lamp])
         cooling_svc.set_lamp(LAMP_REPORT[lamp], why)
-
-    def _lamp_keep(self, want: str) -> None:
-        """The lamp ('off', 'breathe', 'white' or 'amber') put back if
-        something wrote over it (forgectrl's red flash leaves the button dark
-        when it ends), once a second, never over the red itself."""
-        if self.homing_session:
-            return
-        now = monotonic()
-        if now < getattr(self, '_lamp_next', 0.0):
-            return
-        self._lamp_next = now + 1.0
-        got = button_pattern()
-        if got in (None, 'red', want):
-            return
-        if want == 'breathe':
-            set_button_breathe()
-        else:
-            set_button_color(LAMP_COLOR[want])
 
     def _fault_clear(self) -> None:
         """A fault left set stays on the machine's record at the service."""
@@ -929,8 +909,8 @@ class Machine(BaseMachine):
         never clears leaves it locked. Bounded by cloud_hold_max_s; the lid,
         the interlock loop, a service cancel, and a verdict that goes
         missing end it the way they end the button wait: latch locked,
-        disarmed, job canceled. The button is solid amber while the wait
-        waits; a verdict that is clean at the first look shows nothing.
+        disarmed, job canceled. The lamp is amber while the wait waits; a
+        verdict that is clean at the first look shows nothing.
 
         A verdict with no hold that permits fire passes. The engine's
         acknowledgment of the armed window (armed: the run airflow up) is
@@ -980,11 +960,10 @@ class Machine(BaseMachine):
             if abort is not None:
                 break
             if not amber:
-                # Solid amber: the print waits on the engine, and a press
-                # does nothing.
+                # Amber: the print waits on the engine, and a press does
+                # nothing.
                 amber = True
                 self._lamp_show('amber', 'cooling')
-            self._lamp_keep('amber')
             if v is None:
                 # Missing inside its grace: neither clean nor lost yet.
                 self._run_wake.wait(.1)
@@ -1022,11 +1001,11 @@ class Machine(BaseMachine):
         acknowledgment may still be on its way when the press is taken. It
         is given the fans' grace plus ACK_MARGIN_S from the press
         (_ack_budget_s); a window still unacknowledged then cancels the
-        print. The latch is unlocked here, the button solid white: the lid,
+        print. The latch is unlocked here, the lamp armed: the lid,
         the interlock loop and a cancel end the print as they do in the
         warm-up. A verdict that stops permitting fire, goes missing, or
         takes back an acknowledgment it gave does not end it: nothing has
-        started, so the latch is locked, the button stops showing white,
+        started, so the latch is locked, the lamp goes off,
         and _press_again has the caller wait the verdict out and ask for
         the press again (_arm_for_the_press).
         """
@@ -1054,7 +1033,6 @@ class Machine(BaseMachine):
             if monotonic() > deadline:
                 abort = 'not acknowledged by the cooling engine in %.0f s' % budget_s
                 break
-            self._lamp_keep('white')
             self._run_wake.wait(.1)
             self._run_wake.clear()
         self._lamp_show('off')
@@ -1136,13 +1114,12 @@ class Machine(BaseMachine):
                 logger.warning('button press seen as a level, not an edge '
                                '(is the switch thread alive?)')
                 break
-            self._lamp_keep('breathe')
             self._run_wake.wait(.1)
             self._run_wake.clear()
-        # The press is taken (or the wait is over): the button stops asking.
-        # A press taken shows solid white until the run; a wait over without
-        # one leaves the button dark.
-        self._lamp_show('white' if abort is None and again is None else 'off')
+        # The press is taken (or the wait is over): the lamp stops asking.
+        # A press taken is armed from here on; a wait over without one is
+        # off.
+        self._lamp_show('armed' if abort is None and again is None else 'off')
         if abort is not None:
             logger.warning('button wait %s - relocking the laser', abort)
             self._latch_lock()
@@ -1339,7 +1316,7 @@ class Machine(BaseMachine):
                 CLEANUP_IDLE_WAIT_S if self._shutting_down else 10.0)),
             ('lock the lens out of the pulse path', lambda: cnc.set_motor_lock('8')),
             ('rest X and Y at their hold currents', self._rest_xy),
-            ('put the button out', self._lamp_off),
+            ('say the lamp is off', lambda: self._lamp_show('off')),
             ('write the header capture of an action that raised', self._write_pending_capture),
         ))
 
@@ -1367,18 +1344,6 @@ class Machine(BaseMachine):
         self._config_from_pulse('idle', {'XShc': header.get('XShc', X_HOLD_CURRENT),
                                          'YShc': header.get('YShc', Y_HOLD_CURRENT)})
         self._run_currents = False
-
-    def _lamp_off(self) -> None:
-        """The button dark, where the light on it is this client's: its
-        breathing white, its solid white or its solid amber, or a button that
-        cannot be read. forgectrl's red flash and its setup lights are not
-        this client's to put out, and in a homing session no light on the
-        button is. The cooling report says the client's light is off."""
-        if self.homing_session:
-            return
-        if button_pattern() in (None, 'breathe', 'white', 'amber'):
-            set_button_color(ButtonColor.OFF)
-        cooling_svc.set_lamp(LAMP_REPORT['off'])
 
     @staticmethod
     def _safe_steps(what: str, steps) -> None:
@@ -1886,9 +1851,9 @@ class Machine(BaseMachine):
                     self._latch_lock()
                     cooling_svc.set_armed(False)
         if msg['action_type'] == 'print' and self._running_action_cancelled:
-            # A print that does not reach its run leaves the button dark,
-            # whatever of its light was up (the solid white after the press).
-            self._lamp_off()
+            # A print that does not reach its run says off, whatever its
+            # lamp said (armed, after the press).
+            self._lamp_show('off')
         if not self._running_action_cancelled:
             progress = None
             if msg['action_type'] == 'print':
@@ -2100,7 +2065,6 @@ class Machine(BaseMachine):
                     self._running_action_cancelled = True
                     self._lamp_show('off')
                     return seconds - remaining
-                self._lamp_keep('white')
             elif self._shutting_down:
                 # The process is going down: the rest of the cool-down is
                 # the engine's own end of session.
@@ -2787,7 +2751,8 @@ class Machine(BaseMachine):
             # run's were forgotten at its press, and one since then is the
             # run's to take on its first pass.
             self._forget_enclosure_edges()
-        self._lamp_show('white')
+        moving = 'armed' if lit else 'white'
+        self._lamp_show(moving)
         self._button_edges = 0
         self._run_wake.clear()
         if park and self._shutting_down:
@@ -2829,7 +2794,7 @@ class Machine(BaseMachine):
         resume_lead = 0
         aborted = False
         paused = False
-        lamp_now = ('white', '')
+        lamp_now = (moving, '')
         # Feed watchdog state: the last progress seen from the feeder and
         # when, whether the job is being held for it, and how many times it
         # has had to be.
@@ -2861,16 +2826,20 @@ class Machine(BaseMachine):
         # The armed window's grace (laser_disarm_s), as the GRBL controller
         # keeps it: a print paused, or re-armed after a hold, that stands
         # waiting for a press with the session armed is locked and disarmed
-        # once the grace has run (disarmed), and stays paused. The first
-        # press after that is taken under the lock, which the hardware
-        # ignores: it re-arms the session, and the latch is unlocked once
-        # the engine acknowledges the new window with a verdict that permits
-        # fire (rearming); the button breathes from the grace to the second
-        # press, which resumes. The re-armed wait has the same grace.
+        # once the grace has run (disarmed), and stays paused. One press
+        # resumes it, as in GRBL mode. Taken under the lock, it re-arms the
+        # session (rearming, until the engine acknowledges the new window),
+        # and the latch is unlocked at once on a verdict that permits fire.
+        # Still down then, the press clears the hardware's button latch and
+        # is the press that resumes (resuming) once the engine has
+        # acknowledged the window. A press that ended before the unlock
+        # leaves the print paused and unlocked for the next. The re-armed
+        # wait has the same grace.
         disarm_s = self._disarm_s() if lit and pausable else None
         grace_at = None
         disarmed = False
         rearming = False
+        resuming = False
         if progress is not None:
             progress.send(force=True)
         # The verdict missing while armed: since when, and whether this loop
@@ -2925,28 +2894,31 @@ class Machine(BaseMachine):
                         ('turn the loop heater off', WaterPump.heater_off),
                         ('write the run airflow', cooling_svc.fallback_airflow),
                     ))
-            # The button says what the job is doing: solid white while it
-            # moves; breathing while a press would resume it, and through the
-            # whole of a pause past the grace (the press that re-arms, the
-            # wait for the engine, the press that resumes); solid amber while
-            # the engine or the feed holds it (a press under a cooling hold
-            # does not resume). Outside a pause past the grace it never
-            # breathes with the latch locked: a press taken then would not
-            # count.
-            if (((rearm or (paused and not v_hold)) and not verdict_latched)
-                    or (paused and (disarmed or rearming))):
+            # The lamp says what the job is doing: armed while a lit run
+            # moves, and from the press that resumes a print re-armed past
+            # the grace; white while a run that never fires moves; breathe
+            # while a print paused past the grace waits for the press that
+            # arms it again; blink while a press would resume a print inside
+            # its armed session (breathe for a run that never fires, which
+            # no press arms); amber while the engine or the feed holds it (a
+            # press under a cooling hold does not resume). Outside a pause
+            # past the grace it asks for no press with the latch locked: a
+            # press taken then would not count.
+            if resuming and not v_hold:
+                lamp = ('armed', '')
+            elif paused and (disarmed or (rearming and verdict_latched)):
                 lamp = ('breathe', 'pause')
+            elif (rearm or (paused and not v_hold)) and not verdict_latched:
+                lamp = ('blink' if lit else 'breathe', 'pause')
             elif paused or verdict_held or feed_held:
                 lamp = ('amber', 'feed' if feed_held else 'cooling')
             else:
-                lamp = ('white', '')
+                lamp = (moving, '')
             if self.homing_session:
                 pass                        # the GRBL controller's lamp, not the session's
             elif lamp != lamp_now:
                 lamp_now = lamp
                 self._lamp_show(*lamp)
-            else:
-                self._lamp_keep(lamp[0])
             if state is MachineState.UNDERRUN:
                 # A live-fed ring went dry mid-run. The stop was instant, so
                 # steps were skipped at speed: the position is not to be
@@ -3042,8 +3014,9 @@ class Machine(BaseMachine):
             # The armed window's grace (disarm_s): a print that stands paused,
             # or re-armed and waiting for its press, with the session armed
             # is locked and disarmed once the grace has run, and stays
-            # paused, breathing for the press that re-arms it. A cancel, the
-            # lid and the interlock loop end it as they end any pause (above).
+            # paused, breathing for the press that arms it again. A cancel,
+            # the lid and the interlock loop end it as they end any pause
+            # (above).
             if disarm_s is not None and (paused or rearm) and not disarmed:
                 if grace_at is None:
                     grace_at = monotonic() + disarm_s
@@ -3056,6 +3029,7 @@ class Machine(BaseMachine):
                     verdict_latched = True
                     disarmed = True
                     rearming = False
+                    resuming = False
                     grace_at = None
                     if rearm:
                         # A re-armed hold becomes a pause: its verdict has
@@ -3066,15 +3040,44 @@ class Machine(BaseMachine):
                     continue
             elif not disarmed:
                 grace_at = None
-            # The re-arm after the grace unlocks only once the engine has
-            # acknowledged the new window (armed) with a verdict that permits
-            # fire, as a print's first arm does.
-            if (lit and paused and verdict_latched and v_resume and v_fire_ok
-                    and (v_armed or not rearming)):
+            # The re-arm after the grace unlocks the same way, ahead of the
+            # engine's acknowledgment of the new window, as a print's first
+            # arm does. The press that re-armed, still down under the
+            # unlock, clears the hardware's button latch and is the press
+            # that resumes; one that ended first leaves the latch set, and
+            # the next press resumes.
+            if lit and paused and verdict_latched and v_resume and v_fire_ok:
                 if self._unlock_in_run():
                     verdict_latched = False
-                    rearming = False
                     grace_at = None
+                    if rearming:
+                        if self._button_latch_state('the re-arm') == 0:
+                            self._press_live = True
+                            resuming = True
+                        continue            # the lamp says which at once
+            # The engine's acknowledgment of a window re-armed past the
+            # grace (armed) is the precondition of its first fire: a press
+            # taken for the resume waits for it, as a print's first press
+            # does (_ack_wait). A lock since the press spent it, and the
+            # print stays paused. The grace bounds the wait.
+            if rearming and v_armed:
+                rearming = False
+            if resuming and not (paused and self._press_live):
+                resuming = False
+            if resuming and not rearming and not v_hold:
+                resuming = False
+                logger.info('the re-armed window is acknowledged; resuming')
+                if not self._resume_retraced(resume_lead):
+                    self._running_action_cancelled = True
+                    aborted = True
+                    break
+                paused = False
+                send_wss_event(self._q_msg_tx, self.running_action_id,
+                               'print:resumed')
+                if progress is not None:
+                    progress.send(force=True)
+                sleep(.05)
+                continue
             if verdict_held:
                 if pausable and v:
                     self._fault_report(v)
@@ -3279,12 +3282,12 @@ class Machine(BaseMachine):
             if pausable and self._button_edges and not feed_held and not rearm:
                 self._button_edges = 0
                 if disarmed:
-                    # Past the grace: taken under the lock, which the hardware
-                    # ignores, so it resumes nothing. It re-arms the session;
-                    # the latch is unlocked once the engine acknowledges the
-                    # new window (above), and the next press resumes.
+                    # Past the grace: taken under the lock. It re-arms the
+                    # session; the latch is unlocked on the next pass, and
+                    # the press, still down then, is the one that resumes
+                    # (above).
                     logger.info('button pressed while paused past the grace; re-arming the '
-                                'laser for the press that resumes')
+                                'laser')
                     disarmed = False
                     rearming = True
                     grace_at = None
@@ -3318,6 +3321,11 @@ class Machine(BaseMachine):
                             self._press_live = False
                             continue
                         self._press_live = True     # taken with the latch unlocked
+                        if rearming:
+                            # A window re-armed past the grace: the resume
+                            # waits for the engine's acknowledgment (above).
+                            resuming = True
+                            continue
                     if not self._resume_retraced(resume_lead):
                         self._running_action_cancelled = True
                         aborted = True

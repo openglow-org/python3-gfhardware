@@ -116,9 +116,10 @@ class ReportTests(unittest.TestCase):
         self.svc.report()
         self.svc.report()
         self.assertEqual((self.params()['lamp'], self.params()['why']), ('press', 'arm'))
-        self.svc.set_lamp('run')
-        self.svc.report()
-        self.assertEqual((self.params()['lamp'], self.params()['why']), ('run', ''))
+        for lamp, why in (('armed', ''), ('resume', 'pause'), ('run', '')):
+            self.svc.set_lamp(lamp, why)
+            self.svc.report()
+            self.assertEqual((self.params()['lamp'], self.params()['why']), (lamp, why))
         # A word outside the vocabulary is refused, and the reports keep
         # the light they carry.
         for lamp, why in (('blink', ''), ('run', 'lid')):

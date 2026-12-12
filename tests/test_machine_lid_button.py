@@ -61,7 +61,7 @@ except ImportError:
     _fcntl.flock = lambda *a, **k: None
     sys.modules['fcntl'] = _fcntl
 
-from gfhardware._common import (InputSwitch, MachineState, ButtonColor,   # noqa: E402
+from gfhardware._common import (InputSwitch, MachineState,   # noqa: E402
                                 SwitchEvent, Position, AxisPosition, PulsPosition,
                                 HeadInfo)
 
@@ -354,6 +354,8 @@ class FakeCNC:
         self.latch = int(v)
         if self.latch:
             self.hw_latch = 1
+        elif SW.word[InputSwitch.SW_BUTTON] and SW.word[InputSwitch.SW_DOORS]:
+            self.hw_latch = 0           # a button down under the unlock clears it
 
     def clear_all(self): self.writes.append(('clear_all', 1))
 
@@ -588,6 +590,11 @@ class FakeCooling:
         self.lamp = (lamp, why)
         self.lamps.append(self.lamp)
 
+    @property
+    def words(self):
+        """Each lamp reported, without its why."""
+        return [lamp for lamp, _ in self.lamps]
+
     def verdict(self):
         if self.stale:
             return None
@@ -642,20 +649,13 @@ def _install_fakes():
     sw_mod.__all__ = ['SwitchMonitor', 'lid_closed']
 
     leds_mod = types.ModuleType('gfhardware.leds')
-    leds_mod.button_colors = []
-    leds_mod.set_button_color = lambda c: leds_mod.button_colors.append(c)
-    leds_mod.set_button_breathe = lambda: leds_mod.button_colors.append('breathe')
-    leds_mod.pattern = None             # what button_pattern() reads; None: unreadable
-    leds_mod.button_pattern = lambda: leds_mod.pattern
     # The head emitters' writes, in order: 'off' for all three, ('lit', v)
     # for the measuring laser lit from a capture's HCil.
     leds_mod.emitters = []
     leds_mod.head_all_led_off = lambda: leds_mod.emitters.append('off')
     leds_mod.set_lid_led = lambda v: None
     leds_mod.set_head_led_from_pulse = lambda v: leds_mod.emitters.append(('lit', v))
-    leds_mod.__all__ = ['set_button_color', 'set_button_breathe', 'button_pattern', 'head_all_led_off',
-                        'set_lid_led',
-                        'set_head_led_from_pulse']
+    leds_mod.__all__ = ['head_all_led_off', 'set_lid_led', 'set_head_led_from_pulse']
 
     cooling_mod = types.ModuleType('gfhardware.cooling')
 
@@ -999,6 +999,11 @@ class MachineClock:
         self.at(t, lambda: (SW._edge(InputSwitch.SW_BUTTON, True),
                             SW._edge(InputSwitch.SW_BUTTON, False)))
 
+    def hold(self, t, until):
+        """The button down at t and up at until."""
+        self.at(t, lambda: SW._edge(InputSwitch.SW_BUTTON, True))
+        self.at(until, lambda: SW._edge(InputSwitch.SW_BUTTON, False))
+
     def run_to(self, until, wake=None):
         """Advance to until, running what falls due; a wake set on the way
         ends the wait there."""
@@ -1070,7 +1075,7 @@ class RunLoopTests(unittest.TestCase):
         SW.__init__()
         COOL.__init__()
         del EVENTS[:]
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         self.m = make_machine()
         SW.handler = self.m._switch_event
 
@@ -1846,26 +1851,14 @@ class ButtonWaitTests(unittest.TestCase):
         SW.handler = self.m._switch_event
         COOL.armed = True
 
-    def test_the_wait_puts_its_breathing_back_once_something_wrote_over_it(self):
-        del LEDS.button_colors[:]
-        LEDS.pattern = 'red'            # forgectrl's flash: left alone
-        SW.press(delay=1.3)
-        t = threading.Timer(0.6, lambda: setattr(LEDS, 'pattern', 'off'))   # the flash ended dark
-        t.start()
-        self.addCleanup(t.cancel)
-        self.addCleanup(setattr, LEDS, 'pattern', None)
-        self.m._button_wait({'id': 42})
-        self.assertEqual(LEDS.button_colors.count('breathe'), 2, LEDS.button_colors)
-
     def test_press_ends_the_wait(self):
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         SW.press(delay=0.05)
         self.m._button_wait({'id': 42})
         self.assertFalse(self.m._running_action_cancelled)
         self.assertNotIn(('laser_latch', 1), CNC.writes)
-        # it breathes while it waits, and is solid white once the press is taken
-        self.assertEqual(LEDS.button_colors, ['breathe', ButtonColor.WHITE])
-        self.assertEqual(COOL.lamps, [('press', 'arm'), ('run', '')])
+        # it asks while it waits, and is armed once the press is taken
+        self.assertEqual(COOL.lamps, [('press', 'arm'), ('armed', '')])
 
     def test_lid_open_cancels_the_wait(self):
         SW.open_lid(delay=0.05)
@@ -1873,7 +1866,7 @@ class ButtonWaitTests(unittest.TestCase):
         self.assertTrue(self.m._running_action_cancelled)
         self.assertIn(('laser_latch', 1), CNC.writes)
         self.assertFalse(COOL.armed)
-        self.assertEqual(LEDS.button_colors[-1], ButtonColor.OFF)
+        self.assertEqual(COOL.lamp, ('off', ''))
 
     def test_a_service_cancel_ends_the_wait_with_the_latch_locked(self):
         # The caller has unlocked the latch for the press; the service
@@ -2165,7 +2158,7 @@ class InitializeTests(unittest.TestCase):
         CNC.__init__()
         SW.__init__()
         COOL.__init__()
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         # The start's other writes land in the kernel's list, in order.
         for owner, name, fn in ((machine_mod, 'set_lid_led', lambda v: CNC.writes.append(('lid_led', v))),
                                 (machine_mod.ZAxis, 'reset', lambda: CNC.writes.append(('z_reset', 1))),
@@ -2198,14 +2191,13 @@ class InitializeTests(unittest.TestCase):
         # leaves the controller's step settings standing: a motion the
         # service asks for writes the session's own (FeederExitTests).
         self.handed_over()
-        LEDS.pattern = 'breathe'            # a light this client would put back or out
-        self.addCleanup(setattr, LEDS, 'pattern', None)
+        del COOL.lamps[:]
         self.m._initialize()
         CNC.run_reads = 3
         self.assertFalse(self.m._run_loop())
-        self.m._lamp_off()
+        self.m._lamp_show('off')
         self.assertEqual(CNC.writes[0], ('laser_latch', 1))
-        self.assertEqual(LEDS.button_colors, [])
+        self.assertEqual(COOL.lamps, [])
         self.assertNotIn('lid_led', [w[0] for w in CNC.writes])
         self.assertNotIn(('enable', 1), CNC.writes)
         self.assertNotIn(('reset', 1), CNC.writes)
@@ -2437,7 +2429,7 @@ class FeedWatchdogTests(unittest.TestCase):
         SW.__init__()
         COOL.__init__()
         del EVENTS[:]
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         self.m = make_machine()
         SW.handler = self.m._switch_event
         COOL.armed = True                   # the engine has acknowledged the job's window
@@ -2487,7 +2479,7 @@ class FeedWatchdogTests(unittest.TestCase):
         self.assertTrue(aborted)
         self.assertIn(('stop', 1), CNC.writes, 'the run started and was held for its feed')
         self.assertNotIn(('resume', 1950), CNC.writes, 'no lit resume')
-        self.assertIn('breathe', LEDS.button_colors, 'the press is asked for again')
+        self.assertIn('resume', COOL.words, 'the press is asked for again')
 
     def test_a_lit_feed_hold_locks_before_its_stop_and_resumes_on_a_new_press(self):
         # A print whose feed stalls: the latch is locked before the stop, so
@@ -2978,7 +2970,7 @@ class ProgressTests(unittest.TestCase):
         SW.__init__()
         COOL.__init__()
         del EVENTS[:]
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         self.m = make_machine()
         SW.handler = self.m._switch_event
         self.q = queue.Queue()
@@ -3522,24 +3514,23 @@ class FeederExitTests(unittest.TestCase):
     # -- the latch: locked until the verdict has passed, unlocked before
     #    the press is asked for, so the press is taken with it unlocked ----
     def _lamp_into_the_writes(self):
-        """The breathing lamp recorded among the cnc writes, so it can be
-        ordered against the unlock."""
-        self.addCleanup(setattr, machine_mod, 'set_button_breathe', machine_mod.set_button_breathe)
-        self.addCleanup(setattr, machine_mod, 'set_button_color', machine_mod.set_button_color)
-        machine_mod.set_button_breathe = lambda: CNC.writes.append(('lamp', 'breathe'))
-        machine_mod.set_button_color = lambda c: CNC.writes.append(('lamp', c.name.lower()))
+        """Each lamp the client reports recorded among the cnc writes, so
+        the one that asks for the press can be ordered against the unlock."""
+        self.addCleanup(vars(COOL).pop, 'set_lamp', None)
+        COOL.set_lamp = lambda lamp, why='': CNC.writes.append(('lamp', lamp))
 
     @staticmethod
     def _breathing_while_locked():
-        """The writes after which the button breathes with the latch locked
-        (with _lamp_into_the_writes; the latch starts locked, the lamp dark)."""
+        """The writes after which the lamp asks for the press with the latch
+        locked (with _lamp_into_the_writes; the latch starts locked, the lamp
+        off)."""
         latch, lamp, bad = 1, 'off', []
         for i, w in enumerate(CNC.writes):
             if w[0] == 'laser_latch':
                 latch = w[1]
             elif w[0] == 'lamp':
                 lamp = w[1]
-            if latch == 1 and lamp == 'breathe':
+            if latch == 1 and lamp == 'press':
                 bad.append((i, w))
         return bad
 
@@ -3564,14 +3555,14 @@ class FeederExitTests(unittest.TestCase):
         SW.press(delay=0.35)
         SW.press(delay=1.0)
         self.m._motion_locked(self._print(), None)
-        self.assertEqual(held[:1], [(1, False, True, ('lamp', 'amber'))],
+        self.assertEqual(held[:1], [(1, False, True, ('lamp', 'wait'))],
                          'while the verdict is closed: locked, not canceled, still armed, the button amber')
         self.assertEqual(held[1:], [False], 'the press taken under the lock started nothing')
         self.assertFalse(self.m._running_action_cancelled)
         self.assertEqual(CNC.starts, [('run', 0, 0)],
                          'the run starts on the second press, with the hardware latch cleared')
         self.assertEqual(self._breathing_while_locked(), [])
-        self.assertEqual(CNC.writes.count(('lamp', 'breathe')), 2, 'asked for the press twice')
+        self.assertEqual(CNC.writes.count(('lamp', 'press')), 2, 'asked for the press twice')
 
     def test_a_verdict_that_closes_during_the_button_wait_is_waited_out_and_the_press_asked_again(self):
         self._go_around(lambda: (setattr(COOL, '_fire_ok', False), setattr(COOL, 'name', 'COLD')),
@@ -3608,7 +3599,7 @@ class FeederExitTests(unittest.TestCase):
         clock.at(0.3, lambda: seen.append(('run', 1) in CNC.writes))
         clock.at(0.4, lambda: setattr(COOL, 'ack', True))
         self.m._motion_locked(self._print(), None)
-        self.assertEqual(seen, [(0, [('lamp', 'breathe')]), False],
+        self.assertEqual(seen, [(0, [('lamp', 'press')]), False],
                          'asked for at once and unlocked; no run ahead of the acknowledgment')
         self.assertFalse(self.m._running_action_cancelled)
         self.assertEqual(CNC.starts, [('run', 0, 0)])
@@ -3637,13 +3628,13 @@ class FeederExitTests(unittest.TestCase):
         clock.at(0.95, lambda: held.append(('run', 1) in CNC.writes))
         clock.press(1.0)
         self.m._motion_locked(self._print(), None)
-        self.assertEqual(held[:1], [(1, False, True, ('lamp', 'amber'))],
+        self.assertEqual(held[:1], [(1, False, True, ('lamp', 'wait'))],
                          'under the hold: locked, not canceled, still armed, the button amber')
         self.assertEqual(held[1:], [False], 'the press taken ahead of the hold started nothing')
         self.assertFalse(self.m._running_action_cancelled)
         self.assertEqual(CNC.starts, [('run', 0, 0)])
         self.assertEqual(self._breathing_while_locked(), [])
-        self.assertEqual(CNC.writes.count(('lamp', 'breathe')), 2, 'asked for the press twice')
+        self.assertEqual(CNC.writes.count(('lamp', 'press')), 2, 'asked for the press twice')
 
     def _warm_up_of(self, seconds):
         set_cfg('MOTION.WARM_UP_DELAY', str(seconds))
@@ -3666,24 +3657,6 @@ class FeederExitTests(unittest.TestCase):
         self.assertNotIn(('run', 1), CNC.writes)
         self.assertEqual(CNC.latch, 1)
 
-    def test_the_span_from_the_press_to_the_run_is_solid_white_and_ends_dark(self):
-        # Pressed at 0.05; something writes over the white at 1.0, and the
-        # 3 s warm-up puts it back at its next look; the service cancels at
-        # 1.5, and the button goes dark.
-        self._warm_up_of(3)
-        self.addCleanup(setattr, LEDS, 'pattern', None)
-        clock = MachineClock(self, self.m)
-        CNC.xy_steps = (0, 0)
-        del LEDS.button_colors[:]
-        clock.press(0.05)
-        clock.at(1.00, lambda: setattr(LEDS, 'pattern', 'off'))
-        clock.at(1.50, lambda: setattr(self.m, '_running_action_cancelled', True))
-        self.m._motion_locked(self._print(), None)
-        self.assertNotIn(('run', 1), CNC.writes)
-        self.assertEqual(LEDS.button_colors.count(ButtonColor.WHITE), 2, 'put back once')
-        self.assertEqual(LEDS.button_colors[-1], ButtonColor.OFF)
-        self.assertEqual(COOL.lamp, ('off', ''))
-
     def test_a_press_that_did_not_reach_the_laser_is_asked_for_again(self):
         # Pressed at 0.05; at 0.5 the board's button latch is set again with
         # nothing seen (no level read, no opening counted). After the warm-up
@@ -3704,7 +3677,7 @@ class FeederExitTests(unittest.TestCase):
         self.m._motion_locked(self._print(), None)
         self.assertFalse(self.m._running_action_cancelled)
         self.assertEqual(CNC.starts, [('run', 0, 0)], 'one run, with the latch the second press cleared')
-        self.assertEqual(CNC.writes.count(('lamp', 'breathe')), 2, 'asked for the press twice')
+        self.assertEqual(CNC.writes.count(('lamp', 'press')), 2, 'asked for the press twice')
         unlocks = [i for i, w in enumerate(CNC.writes) if w == ('laser_latch', 0)]
         self.assertIn(('laser_latch', 1), CNC.writes[unlocks[0]:unlocks[1]],
                       'locked again before the second ask, as every arm starts')
@@ -3726,7 +3699,7 @@ class FeederExitTests(unittest.TestCase):
         self.m._motion_locked(self._print(), None)
         self.assertTrue(self.m._running_action_cancelled)
         self.assertNotIn(('run', 1), CNC.writes)
-        self.assertEqual(CNC.writes.count(('lamp', 'breathe')), 3, 'the press asked for, then twice again')
+        self.assertEqual(CNC.writes.count(('lamp', 'press')), 3, 'the press asked for, then twice again')
         self.assertEqual(CNC.latch, 1)
 
     def test_a_button_latch_that_cannot_be_read_before_the_run_cancels(self):
@@ -3887,7 +3860,7 @@ class FeederExitTests(unittest.TestCase):
         self.assertEqual(seen, [0], 'the latch was locked at the press')
         w = CNC.writes
         self.assertIn(('run', 1), w)
-        self.assertLess(w.index(('laser_latch', 0)), w.index(('lamp', 'breathe')),
+        self.assertLess(w.index(('laser_latch', 0)), w.index(('lamp', 'press')),
                         'the button breathes only once a press can count')
         self.assertEqual(w.count(('laser_latch', 0)), 1)
         self.assertGreater(w.index(('laser_latch', 1), w.index(('run', 1))),
@@ -4016,7 +3989,7 @@ class FeederExitTests(unittest.TestCase):
         COOL.set_armed(True)
         self.m._arm_for_the_press(self._print())
         self.assertTrue(self.m._running_action_cancelled)
-        self.assertNotIn(('lamp', 'breathe'), CNC.writes)
+        self.assertNotIn(('lamp', 'press'), CNC.writes)
         self.assertNotIn(('laser_latch', 0), CNC.writes)
         self.assertEqual(CNC.latch, 1)
         self.assertFalse(COOL.armed)
@@ -4033,7 +4006,7 @@ class FeederExitTests(unittest.TestCase):
         COOL._fire_ok = False
         COOL.name = 'WARMUP'
         at_early_press = []
-        SW._later(0.15, lambda: (at_early_press.append((CNC.latch, ('lamp', 'breathe') in CNC.writes)),
+        SW._later(0.15, lambda: (at_early_press.append((CNC.latch, ('lamp', 'press') in CNC.writes)),
                                  SW._edge(InputSwitch.SW_BUTTON, True),
                                  SW._edge(InputSwitch.SW_BUTTON, False)))
         timer = threading.Timer(0.4, lambda: (setattr(COOL, '_fire_ok', True), setattr(COOL, 'name', 'OK')))
@@ -4227,12 +4200,12 @@ class FeederExitTests(unittest.TestCase):
 
     # -- a live feed that did not land, or did not finish -----------------
     def test_a_live_feed_that_cannot_be_declared_cancels_before_the_run(self):
-        # The button: breathing for the press from the arm's start (no
-        # hold stands, so no amber), solid white after it, dark once the
-        # print is canceled; the cooling report says each.
+        # The lamp: asking for the press from the arm's start (no hold
+        # stands, so no wait), armed after it, off once the print is
+        # canceled.
         self.declare_error = OSError('streaming=1 did not land')
         CNC.xy_steps = (0, 0)
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         SW.press(delay=0.05)
         self.m._motion_locked(self._print(), None)
         self.assertTrue(self.m._running_action_cancelled)
@@ -4240,8 +4213,7 @@ class FeederExitTests(unittest.TestCase):
         self.assertEqual(CNC.latch, 1, 'the latch, unlocked for the press, is locked again')
         self.assertFalse(COOL.armed)
         self._assert_feeder_stopped_before_the_park()
-        self.assertEqual(LEDS.button_colors, ['breathe', ButtonColor.WHITE, ButtonColor.OFF])
-        self.assertEqual(COOL.lamps, [('press', 'arm'), ('run', ''), ('off', '')])
+        self.assertEqual(COOL.lamps, [('press', 'arm'), ('armed', ''), ('off', '')])
 
     def test_a_live_fed_run_that_ends_with_bytes_unfed_is_canceled(self):
         # The kernel went idle with the feeder still holding part of the
@@ -4721,81 +4693,50 @@ class KernelFaultTests(unittest.TestCase):
         # 10 s, and at 1 s in a shutdown (forgectrl kills the controller
         # 5 s after its SIGTERM). Either way the cleanup goes on: the lens
         # lock is still written (the kernel refuses it under the run) and
-        # the button is put out, after the wait and the lens lock.
-        self.addCleanup(setattr, LEDS, 'pattern', None)
-        self.addCleanup(setattr, machine_mod, 'set_button_color', machine_mod.set_button_color)
+        # the lamp is said off, after the wait and the lens lock.
+        self.addCleanup(vars(COOL).pop, 'set_lamp', None)
         clock = MachineClock(self, self.m, horizon=30.0)
-        lamp = []       # each lamp write: the color, the lens locks written and refused, the time
-        machine_mod.set_button_color = lambda color: lamp.append(
-            (color, CNC.writes.count(('motor_lock', '8')), CNC.motor_lock_refusals, clock.elapsed >= 10.0))
+        lamp = []       # each lamp report: the word, the lens locks written and refused, the time
+        COOL.set_lamp = lambda word, why='': lamp.append(
+            (word, CNC.writes.count(('motor_lock', '8')), CNC.motor_lock_refusals, clock.elapsed >= 10.0))
 
         CNC._state = MachineState.FAULT
         CNC.stop_error = OSError(errno.EPERM, 'EPERM')
-        LEDS.pattern = 'breathe'
         self.m._action_cleanup()
         self.assertEqual(clock.elapsed, 0.0)
         self.assertIs(CNC._state, MachineState.FAULT)
-        self.assertEqual(lamp, [(ButtonColor.OFF, 1, 0, False)])
+        self.assertEqual(lamp, [('off', 1, 0, False)])
 
         del lamp[:]
         CNC.stop_error = None
         CNC._state = MachineState.RUNNING
         CNC.stop_reads = 10 ** 6
-        LEDS.pattern = 'breathe'
         self.m._action_cleanup()
         self.assertGreaterEqual(clock.elapsed, 10.0)
         self.assertLess(clock.elapsed, 10.1)
-        self.assertEqual(lamp, [(ButtonColor.OFF, 1, 1, True)])
+        self.assertEqual(lamp, [('off', 1, 1, True)])
 
         del lamp[:]
         start = clock.elapsed
         CNC.run()                   # a run whose stop's ramp never ends, again
         self.m._shutting_down = True
-        LEDS.pattern = 'breathe'
         self.m._action_cleanup()
         self.assertGreaterEqual(clock.elapsed - start, machine_mod.CLEANUP_IDLE_WAIT_S)
         self.assertLess(clock.elapsed - start, machine_mod.CLEANUP_IDLE_WAIT_S + 0.1)
-        self.assertEqual([c for c, *_ in lamp], [ButtonColor.OFF])
+        self.assertEqual([c for c, *_ in lamp], ['off'])
 
-    def test_cleanup_puts_the_button_out_last(self):
+    def test_cleanup_says_the_lamp_is_off_last(self):
         # An exception in the button wait or the run loop skips the lamp
-        # write that ends them: the cleanup puts out a button left breathing,
-        # white or amber, after the stop, the latch and the disarm.
-        self.addCleanup(setattr, LEDS, 'pattern', None)
-        self.addCleanup(setattr, machine_mod, 'set_button_color', machine_mod.set_button_color)
+        # report that ends them: the cleanup says off, after the stop, the
+        # latch and the disarm.
+        self.addCleanup(vars(COOL).pop, 'set_lamp', None)
         seen = []
-        machine_mod.set_button_color = lambda c: seen.append((c, CNC.latch, COOL.armed, COOL.mode))
-        for left in ('breathe', 'white', 'amber', None):
-            del seen[:]
-            CNC.latch = 0
-            COOL.armed = True
-            COOL.mode = 'run'
-            LEDS.pattern = left
-            self.m._action_cleanup()
-            self.assertEqual(seen, [(ButtonColor.OFF, 1, False, 'idle')], left)
-        # forgectrl's red flash, and a light that is not this client's, stay.
-        for left in ('red', 'other', 'off'):
-            del seen[:]
-            LEDS.pattern = left
-            self.m._action_cleanup()
-            self.assertEqual(seen, [], left)
-
-    def test_a_button_that_cannot_be_written_skips_nothing_in_the_cleanup(self):
-        self.addCleanup(setattr, LEDS, 'pattern', None)
-        self.addCleanup(setattr, machine_mod, 'set_button_color', machine_mod.set_button_color)
-
-        def refuse(color):
-            raise OSError(5, 'EIO')
-        machine_mod.set_button_color = refuse
-        LEDS.pattern = 'breathe'
+        COOL.set_lamp = lambda word, why='': seen.append((word, CNC.latch, COOL.armed, COOL.mode))
+        CNC.latch = 0
         COOL.armed = True
         COOL.mode = 'run'
-        self.m._feeder = FakeFeeder()
         self.m._action_cleanup()
-        self.assertIn(('laser_latch', 1), CNC.writes)
-        self.assertFalse(COOL.armed)
-        self.assertEqual(COOL.mode, 'idle')
-        self.assertIsNone(self.m._feeder)
+        self.assertEqual(seen, [('off', 1, False, 'idle')])
 
     def test_shutdown_runs_to_the_end_when_the_stop_is_refused(self):
         CNC.stop_error = OSError(1, 'EPERM')
@@ -5017,11 +4958,11 @@ class VerdictHoldTests(unittest.TestCase):
         # button dark. Once the engine releases, the unlock takes, the
         # button breathes, and the press resumes it.
         clock = MachineClock(self, self.m)
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         held = []
         clock.at(0.05, lambda: (setattr(COOL, '_fire_ok', False), setattr(CNC, 'engine_holds', True)))
         clock.at(0.30, self._release)
-        clock.at(0.60, lambda: held.append((CNC.latch, 'breathe' in LEDS.button_colors,
+        clock.at(0.60, lambda: held.append((CNC.latch, 'resume' in COOL.words,
                                             ('resume', 1950) in CNC.writes)))
         clock.at(0.70, lambda: setattr(CNC, 'engine_holds', False))
         clock.press(1.00)
@@ -5062,20 +5003,20 @@ class VerdictHoldTests(unittest.TestCase):
 
     def _seen(self):
         return (self.m._running_action_cancelled, CNC.latch, COOL.armed,
-                LEDS.button_colors[-1:], COOL.lamp, ('resume', 1950) in CNC.writes)
+                COOL.lamp, ('resume', 1950) in CNC.writes)
 
     def test_the_wait_for_the_press_after_a_relock_ends_at_the_grace(self):
         # Verdict clean at 0.3 and the latch unlocked: the print waits for
         # its press, armed. The hold's bound (0.6 s here) does not end that
         # wait; the armed window's grace (laser_disarm_s, 1 s here) does:
-        # the latch is locked again and the session disarmed, the button
-        # still breathing, and the print stays paused, not canceled. The press at 1.8,
+        # the latch is locked again and the session disarmed, the lamp
+        # asking for the press that arms, and the print stays paused, not canceled. The press at 1.8,
         # taken under the lock, resumes nothing: it re-arms the session, and
         # the latch is unlocked for the next. The press at 2.2 resumes it.
         self._grace(1.0)
         self.m._hold_max_s = lambda: 0.6
         clock = MachineClock(self, self.m)
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         seen = []
         clock.at(0.05, lambda: setattr(COOL, '_fire_ok', False))
         clock.at(0.30, self._release)
@@ -5086,49 +5027,92 @@ class VerdictHoldTests(unittest.TestCase):
         clock.press(2.20)
         clock.at(2.50, lambda: setattr(CNC, '_reads_left', 1))
         aborted = self._run()
-        pause = ('press', 'pause')
-        self.assertEqual(seen, [(False, 0, True, ['breathe'], pause, False),
-                                (False, 1, False, ['breathe'], pause, False),
-                                (False, 0, True, ['breathe'], pause, False)],
+        arm, resume = ('press', 'pause'), ('resume', 'pause')
+        self.assertEqual(seen, [(False, 0, True, resume, False),
+                                (False, 1, False, arm, False),
+                                (False, 0, True, resume, False)],
                          'unlocked and armed inside the grace; locked and disarmed past it; '
-                         're-armed and unlocked after the first press, not resumed; breathing '
-                         'throughout')
+                         're-armed and unlocked after the first press, not resumed')
         self.assertFalse(aborted)
         self.assertFalse(self.m._running_action_cancelled)
         self.assertEqual([s for s in CNC.starts if s[0] == 'resume'], [('resume', 0, 0)],
                          'the second press resumes it, with the hardware latch cleared')
 
-    def test_a_button_pause_past_the_grace_is_disarmed_and_resumes_on_two_presses(self):
-        # Paused on the button at 0.05: past the grace (1 s here) the latch
-        # is locked and the session disarmed, the print still paused. The
-        # press at 1.5 re-arms it; the latch stays locked until the engine
-        # acknowledges the new window (it does at 2.0), then a full grace of
-        # its own runs from that unlock: at 2.8, 1.3 s after the re-arm, it
-        # still waits. The button breathes throughout. The press at 2.9 resumes.
+    def _past_the_grace(self):
+        """A print paused on the button at 0.05 and disarmed at the grace
+        (1 s), the engine's acknowledgment withheld from 1.45: the clock and
+        the list its samples go to."""
         self._grace(1.0)
         clock = MachineClock(self, self.m)
-        del LEDS.button_colors[:]
         seen = []
         clock.press(0.05)
         clock.at(1.40, lambda: seen.append(self._seen()))
         clock.at(1.45, lambda: setattr(COOL, 'ack', False))
-        clock.press(1.50)
-        clock.at(1.70, lambda: seen.append(self._seen()))
+        return clock, seen
+
+    def test_a_button_pause_past_the_grace_resumes_on_one_press_held_to_the_unlock(self):
+        # Past the grace the latch is locked and the session disarmed, the
+        # print still paused, the lamp asking for the press that arms. The
+        # button goes down at 1.5 and comes up at 1.6: the press re-arms the
+        # session and the latch is unlocked under it, ahead of the engine's
+        # acknowledgment, so it clears the board's latch and the lamp says
+        # armed. The print resumes once the engine acknowledges the new
+        # window, at 2.0, and not before.
+        clock, seen = self._past_the_grace()
+        clock.hold(1.50, 1.60)
+        clock.at(1.90, lambda: seen.append(self._seen() + (CNC.hw_latch,)))
         clock.at(2.00, lambda: setattr(COOL, 'ack', True))
-        clock.at(2.80, lambda: seen.append(self._seen()))
-        clock.press(2.90)
-        clock.at(3.20, lambda: setattr(CNC, '_reads_left', 1))
+        clock.at(2.10, lambda: seen.append(self._seen()))
+        clock.at(2.40, lambda: setattr(CNC, '_reads_left', 1))
         aborted = self._run()
-        pause = ('press', 'pause')
-        self.assertEqual(seen, [(False, 1, False, ['breathe'], pause, False),
-                                (False, 1, True, ['breathe'], pause, False),
-                                (False, 0, True, ['breathe'], pause, False)],
-                         'disarmed past the grace; re-armed and locked until the engine '
-                         'acknowledges; then unlocked for a full grace; breathing throughout')
+        self.assertEqual(seen, [(False, 1, False, ('press', 'pause'), False),
+                                (False, 0, True, ('armed', ''), False, 0),
+                                (False, 0, True, ('armed', ''), True)],
+                         'disarmed past the grace; re-armed and unlocked under the press, '
+                         'not resumed ahead of the acknowledgment; resumed on it')
         self.assertFalse(aborted)
         self.assertEqual(COOL.arms[-2:], [False, True])
         self.assertEqual([s for s in CNC.starts if s[0] == 'resume'], [('resume', 0, 0)],
-                         'one resume, on the second press, with the hardware latch cleared')
+                         'one resume, on the one press, with the hardware latch cleared')
+
+    def test_a_press_in_a_re_armed_window_resumes_only_once_the_engine_acknowledges_it(self):
+        # The press at 1.5 ends before the unlock: the board's latch stays
+        # set, and the print waits, unlocked, for the next. The press at 1.7
+        # clears it ahead of the acknowledgment: no resume until 2.0.
+        clock, seen = self._past_the_grace()
+        clock.press(1.50)
+        clock.at(1.60, lambda: seen.append(self._seen() + (CNC.hw_latch,)))
+        clock.press(1.70)
+        clock.at(1.90, lambda: seen.append(self._seen()))
+        clock.at(2.00, lambda: setattr(COOL, 'ack', True))
+        clock.at(2.10, lambda: seen.append(self._seen()))
+        clock.at(2.40, lambda: setattr(CNC, '_reads_left', 1))
+        aborted = self._run()
+        self.assertEqual(seen[1:], [(False, 0, True, ('resume', 'pause'), False, 1),
+                                    (False, 0, True, ('armed', ''), False),
+                                    (False, 0, True, ('armed', ''), True)],
+                         'unlocked with the latch set after the short press; the next press '
+                         'taken, not resumed ahead of the acknowledgment; resumed on it')
+        self.assertFalse(aborted)
+        self.assertEqual([s for s in CNC.starts if s[0] == 'resume'], [('resume', 0, 0)])
+
+    def test_a_lock_after_the_press_spends_it_and_the_print_waits_for_a_new_press(self):
+        # The press held at 1.5 is taken; the verdict refuses fire at 1.7
+        # (the latch locks, and the board's latch is set again) and permits
+        # it at 1.8; the engine acknowledges the window at 2.0. The print
+        # does not resume on the spent press: it waits, unlocked, for the
+        # press at 2.3, which clears the board's latch.
+        clock, seen = self._past_the_grace()
+        clock.hold(1.50, 1.60)
+        clock.at(1.70, lambda: setattr(COOL, '_fire_ok', False))
+        clock.at(1.80, self._release)
+        clock.at(2.00, lambda: setattr(COOL, 'ack', True))
+        clock.at(2.20, lambda: seen.append(self._seen() + (CNC.hw_latch,)))
+        clock.press(2.30)
+        clock.at(2.60, lambda: setattr(CNC, '_reads_left', 1))
+        self.assertFalse(self._run())
+        self.assertEqual(seen[1:], [(False, 0, True, ('resume', 'pause'), False, 1)])
+        self.assertEqual([s for s in CNC.starts if s[0] == 'resume'], [('resume', 0, 0)])
 
     def test_a_stop_another_writer_makes_past_the_grace_cancels_at_the_re_arm(self):
         # Paused past the grace (1 s), disarmed and locked: another writer's
@@ -5156,22 +5140,24 @@ class VerdictHoldTests(unittest.TestCase):
         self.assertEqual(CNC.latch, 1)
 
     def test_a_re_arm_the_engine_does_not_acknowledge_inside_the_grace_is_disarmed_again(self):
-        # Disarmed past the grace (1 s here), re-armed by the press at 1.4;
-        # the engine never acknowledges the new window, so the latch stays
-        # locked, and one grace later the session is disarmed again.
+        # Disarmed past the grace (1 s here), re-armed by the press held
+        # from 1.4 to 1.5 and unlocked under it; the engine never
+        # acknowledges the new window, so the print does not resume, and one
+        # grace later the latch is locked and the session disarmed again.
         self._grace(1.0)
         clock = MachineClock(self, self.m)
         seen = []
         clock.press(0.05)
         clock.at(1.30, lambda: setattr(COOL, 'ack', False))
-        clock.press(1.40)
+        clock.hold(1.40, 1.50)
         clock.at(1.60, lambda: seen.append((CNC.latch, COOL.armed)))
         clock.at(2.70, lambda: seen.append((CNC.latch, COOL.armed)))
         clock.at(2.80, lambda: setattr(self.m, '_running_action_cancelled', True))
         self.assertTrue(self._run())
-        self.assertEqual(seen, [(1, True), (1, False)],
-                         're-armed and locked, then disarmed again one grace later')
+        self.assertEqual(seen, [(0, True), (1, False)],
+                         're-armed and unlocked, then locked and disarmed again one grace later')
         self.assertEqual(COOL.arms[-3:], [False, True, False])
+        self.assertEqual([s for s in CNC.starts if s[0] == 'resume'], [])
 
     def test_each_pause_waits_a_full_grace(self):
         # Paused at 0.05, resumed at 0.5, paused again at 0.9: the second
@@ -5279,21 +5265,21 @@ class VerdictHoldTests(unittest.TestCase):
         # lock and leaves the board's latch set. Clean at 0.8, the press
         # that counts at 1.0.
         clock = MachineClock(self, self.m)
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         seen = []
         # The verdict that closes it is the machine's button reserved for a
         # prompt on the control panel: the press at 0.7 is the prompt's.
         clock.at(0.05, lambda: setattr(COOL, '_fire_ok', False))
         clock.at(0.30, self._release)
         clock.at(0.50, COOL.reserve_button)
-        clock.at(0.65, lambda: seen.append((CNC.latch, LEDS.button_colors[-1:])))
+        clock.at(0.65, lambda: seen.append((CNC.latch, COOL.lamp)))
         clock.press(0.70)
         clock.at(0.75, lambda: seen.append(CNC.hw_latch))
         clock.at(0.80, COOL.release_button)
         clock.press(1.00)
         clock.at(1.30, lambda: setattr(CNC, '_reads_left', 1))
         aborted = self._run()
-        self.assertEqual(seen, [(1, [ButtonColor.AMBER]), 1],
+        self.assertEqual(seen, [(1, ('wait', 'cooling')), 1],
                          'locked and amber once the verdict closed again; the press then left the latch set')
         self.assertFalse(aborted)
         self.assertEqual([s for s in CNC.starts if s[0] == 'resume'], [('resume', 0, 0)])
@@ -5352,9 +5338,9 @@ class VerdictHoldTests(unittest.TestCase):
         clock.press(0.05)
         clock.at(0.20, lambda: (setattr(COOL, '_hold', False), setattr(COOL, '_fire_ok', False),
                                 setattr(CNC, 'engine_holds', True)))
-        clock.at(0.30, lambda: LEDS.button_colors.clear())     # the lamp from the lock on
+        clock.at(0.30, lambda: COOL.lamps.clear())             # the lamp from the lock on
         clock.at(0.50, self._release)
-        clock.at(0.65, lambda: held.append((CNC.latch, 'breathe' in LEDS.button_colors)))
+        clock.at(0.65, lambda: held.append((CNC.latch, 'resume' in COOL.words)))
         clock.press(0.70)
         clock.at(0.80, lambda: setattr(CNC, 'engine_holds', False))
         clock.press(1.00)
@@ -5400,25 +5386,29 @@ class VerdictHoldTests(unittest.TestCase):
         self.assertNotIn(('laser_latch', 1), w[:w.index(('resume', 1950))])
         self.assertEqual(CNC.starts[-1], ('resume', 0, 0))
 
-    # -- the button in the run: solid white while the job moves, breathing
-    #    while a press would resume it, dark while one would not ----------
-    def test_the_button_is_white_while_the_job_moves_and_breathes_while_a_press_would_resume_it(self):
+    # -- the lamp in the run: armed while a print moves, resume while a
+    #    press would resume it, wait while one would not; run while a run
+    #    that never fires moves -------------------------------------------
+    def test_the_lamp_is_armed_while_the_print_moves_and_resume_while_a_press_would_resume_it(self):
         # Paused on the button at 0.1 with the latch unlocked, resumed by the
-        # press at 0.5; the button read at 0.05, 0.35 and 0.75.
-        del LEDS.button_colors[:]
+        # press at 0.5; the lamp read at 0.05, 0.35 and 0.75.
         lamp = []
         for at in (0.05, 0.35, 0.75):
-            SW._later(at, lambda: lamp.append((LEDS.button_colors[-1:], COOL.lamp)))
+            SW._later(at, lambda: lamp.append(COOL.lamp))
         SW.press(delay=0.10)
         SW.press(delay=0.50)
         SW._later(0.90, lambda: setattr(CNC, '_reads_left', 1))
         self.assertFalse(self._run())
-        self.assertEqual(lamp, [([ButtonColor.WHITE], ('run', '')),
-                                (['breathe'], ('press', 'pause')),
-                                ([ButtonColor.WHITE], ('run', ''))],
+        self.assertEqual(lamp, [('armed', ''), ('resume', 'pause'), ('armed', '')],
                          'moving, paused on the button, moving again')
+        self.assertEqual(COOL.lamp, ('off', ''), 'off once the run has ended')
 
-    def test_the_button_is_amber_while_a_press_would_not_resume_the_job(self):
+    def test_a_run_that_never_fires_says_run(self):
+        CNC.run_reads = 3
+        self.assertFalse(self.m._run_loop())
+        self.assertEqual(COOL.lamps, [('run', ''), ('off', '')])
+
+    def test_the_lamp_says_wait_while_a_press_would_not_resume_the_job(self):
         # Each row has the job stopped by 0.3 s, reads the button at 0.45 and
         # cancels at 0.55. The two pauses breathe until 0.2, when the verdict
         # asks for a hold, or refuses fire with no hold asked, under them.
@@ -5441,30 +5431,13 @@ class VerdictHoldTests(unittest.TestCase):
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
-                del LEDS.button_colors[:]
+                del COOL.lamps[:]
                 lamp = []
                 arrange()
-                SW._later(0.45, lambda: lamp.append((LEDS.button_colors[-1:], COOL.lamp)))
+                SW._later(0.45, lambda: lamp.append(COOL.lamp))
                 SW._later(0.55, lambda: setattr(self.m, '_running_action_cancelled', True))
                 self.assertTrue(self._run())
-                self.assertEqual(lamp, [([ButtonColor.AMBER], ('wait', why))])
-
-    def test_the_run_puts_its_lamp_back_once_something_wrote_over_it(self):
-        # forgectrl's red flash is on the button from the start, and leaves
-        # it dark at 0.6: the run writes nothing over the red, and puts its
-        # solid white back at its next look (once a second). The program
-        # ends at 1.5.
-        self.addCleanup(setattr, LEDS, 'pattern', None)
-        clock = MachineClock(self, self.m)
-        LEDS.pattern = 'red'
-        del LEDS.button_colors[:]
-        under_red = []
-        clock.at(0.60, lambda: (under_red.append(LEDS.button_colors.count(ButtonColor.WHITE)),
-                                setattr(LEDS, 'pattern', 'off')))
-        clock.at(1.50, lambda: setattr(CNC, '_reads_left', 1))
-        self.assertFalse(self._run())
-        self.assertEqual(under_red, [1], 'the run start alone, nothing over the red')
-        self.assertEqual(LEDS.button_colors.count(ButtonColor.WHITE), 2, 'put back once')
+                self.assertEqual(lamp, [('wait', why)])
 
     def _hold_events(self):
         return [e for e in EVENTS if e.startswith('fault:') or e in ('print:paused', 'print:resumed')]
@@ -6117,11 +6090,11 @@ class VerdictHoldTests(unittest.TestCase):
         clock.at(0.20, lambda: setattr(COOL, '_fire_ok', False))
         clock.at(0.40, lambda: (self._release(), SW._edge(InputSwitch.SW_BUTTON, True),
                                 SW._edge(InputSwitch.SW_BUTTON, False)))
-        clock.at(0.55, lambda: seen.append((('resume', 1950) in CNC.writes, CNC.latch, LEDS.button_colors[-1:])))
+        clock.at(0.55, lambda: seen.append((('resume', 1950) in CNC.writes, CNC.latch, COOL.lamp)))
         clock.press(0.70)
         clock.at(1.00, lambda: setattr(CNC, '_reads_left', 1))
         self.assertFalse(self._run())
-        self.assertEqual(seen, [(False, 0, ['breathe'])], 'unlocked, not resumed, breathing for a new press')
+        self.assertEqual(seen, [(False, 0, ('resume', 'pause'))], 'unlocked, not resumed, asking for a new press')
         self.assertEqual([s for s in CNC.starts if s[0] == 'resume'], [('resume', 0, 0)])
 
     def test_a_press_on_a_latch_locked_unseen_resumes_nothing(self):
@@ -6160,10 +6133,8 @@ class VerdictHoldTests(unittest.TestCase):
         lock = CNC.laser_latch
         self.addCleanup(vars(CNC).pop, 'laser_latch', None)
         CNC.laser_latch = lambda v: (log.append(('latch', int(v), round(clock.elapsed, 6))), lock(v))
-        for name in ('set_button_breathe', 'set_button_color'):
-            self.addCleanup(setattr, machine_mod, name, getattr(machine_mod, name))
-        machine_mod.set_button_breathe = lambda: log.append(('lamp', 'breathe', round(clock.elapsed, 6)))
-        machine_mod.set_button_color = lambda c: log.append(('lamp', c, round(clock.elapsed, 6)))
+        self.addCleanup(vars(COOL).pop, 'set_lamp', None)
+        COOL.set_lamp = lambda word, why='': log.append(('lamp', word, round(clock.elapsed, 6)))
         clock.at(0.05, lambda: setattr(COOL, '_fire_ok', False))
         clock.at(0.30, self._release)
         clock.at(0.45, lambda: setattr(COOL, '_fire_ok', False))
@@ -6171,7 +6142,7 @@ class VerdictHoldTests(unittest.TestCase):
         self._run()
         relock = [e for e in log if e[:2] == ('latch', 1) and e[2] >= 0.45][0]
         dark = [e for e in log if e[0] == 'lamp' and e[2] >= 0.45][0]
-        self.assertEqual(dark[1:], (ButtonColor.AMBER, relock[2]), 'the button breathed on over the locked latch')
+        self.assertEqual(dark[1:], ('wait', relock[2]), 'the lamp asked on over the locked latch')
 
     def test_a_verdict_held_resume_waits_for_a_press_that_reached_the_laser(self):
         # Held by the verdict at 0.05 (the latch locked); clean at 0.30, so
@@ -6470,7 +6441,7 @@ class VerdictHoldTests(unittest.TestCase):
         # the unlock takes, the button breathes, and the press at 1.00
         # resumes it with the hardware's latch cleared.
         clock = MachineClock(self, self.m)
-        del LEDS.button_colors[:]
+        del COOL.lamps[:]
         latch = CNC.laser_latch
         holds = []
 
@@ -6485,7 +6456,7 @@ class VerdictHoldTests(unittest.TestCase):
         mid = []
         clock.press(0.05)                            # the pause
         clock.press(0.40)                            # under the engine's hold
-        clock.at(0.60, lambda: mid.append((CNC.latch, 'breathe' in LEDS.button_colors,
+        clock.at(0.60, lambda: mid.append((CNC.latch, 'resume' in COOL.words,
                                            [s for s in CNC.starts if s[0] == 'resume'])))
         clock.at(0.70, lambda: holds.append(False))
         clock.press(1.00)                            # the resume
@@ -6625,22 +6596,14 @@ class VerdictWaitTests(unittest.TestCase):
         # A hold with no fault of its own tells the app nothing.
         self.assertEqual([e for e in EVENTS if e.startswith(('print:', 'fault:'))], [])
 
-    def test_the_wait_shows_amber_and_puts_it_back_once_something_wrote_over_it(self):
-        # forgectrl's red flash is on the button from the start and leaves it
-        # dark at 0.6: nothing is written over the red, and the amber is put
-        # back at the wait's next look. The verdict clears at 1.3.
-        self.addCleanup(setattr, LEDS, 'pattern', None)
-        del LEDS.button_colors[:]
-        LEDS.pattern = 'red'
+    def test_the_wait_says_wait_once(self):
+        # The verdict clears at 1.3.
         COOL.armed = True
         COOL._fire_ok = False
         clock = MachineClock(self, self.m)
-        clock.at(0.6, lambda: setattr(LEDS, 'pattern', 'off'))
         clock.at(1.3, lambda: setattr(COOL, '_fire_ok', True))
         self.m._verdict_wait()
         self.assertFalse(self.m._running_action_cancelled)
-        self.assertEqual(LEDS.button_colors, [ButtonColor.AMBER, ButtonColor.AMBER],
-                         'shown at the start, nothing over the red, put back once')
         self.assertEqual(COOL.lamps, [('wait', 'cooling')])
 
     def test_a_clean_verdict_does_not_wait(self):

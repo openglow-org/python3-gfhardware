@@ -30,26 +30,6 @@ SwitchEvent = namedtuple('SwitchEvent', ['sec', 'usec', 'type', 'code', 'val'])
 Temperature = namedtuple('Temperature', ['raw', 'C', 'F'])
 
 
-class ButtonColor(Enum):
-    OFF = (0, 0, 0)
-    WHITE = (200, 255, 255)
-    # The cloud client shows it solid while the cooling verdict or the pulse
-    # feed holds a print; forgectrl's blinking amber is the same color.
-    AMBER = (255, 110, 0)
-    RED = (255, 0, 0)
-    PINK = (255, 0, 128)
-    MAGENTA = (255, 0, 255)
-    ORANGE = (255, 128, 0)
-    YELLOW = (255, 255, 0)
-    LIME = (128, 255, 0)
-    GREEN = (0, 255, 0)
-    TEAL = (0, 255, 128)
-    SKYBLUE = (0, 128, 255)
-    CYAN = (0, 255, 255)
-    BLUE = (0, 0, 255)
-    PURPLE = (128, 0, 255)
-
-
 class Dir(Enum):
     Neg = 0
     Pos = 1
@@ -146,7 +126,7 @@ __all__ = [
     'LOGGER_NAME', 'PULS_DEVICE', 'SYSFS_GF_BASE', 'SWITCH_DEVICE', 'TEMP_SENSORS', 'XY_STEP_PER_MM',
     'Z_STEP_PER_MM',
     # Enums
-    'ButtonColor', 'Dir', 'EventCode', 'InputSwitch', 'MachineState', 'Microstep', 'SynCode', 'ZCur',
+    'Dir', 'EventCode', 'InputSwitch', 'MachineState', 'Microstep', 'SynCode', 'ZCur',
     # Functions
     'load_installed_extension', 'read_file', 'write_attr', 'write_file',
     # Named Tuples
