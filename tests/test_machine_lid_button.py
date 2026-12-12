@@ -579,14 +579,30 @@ class FakeCooling:
         self.fallbacks = 0
         self.lamp = None
         self.lamps = []
+        # The engine's lag: for lag_s after an armed report the verdict on
+        # file is the idle machine's (clean, stamped before the report),
+        # then, with first set, that verdict for first_s, then the case's.
+        self.lag_s = 0.0
+        self.first = None
+        self.first_s = 0.0
+        self.armed_at = 0.0
+        self._armed_real = None
 
     def set_armed(self, a):
         self.armed = bool(a)
         self.arms.append(self.armed)
+        if self.armed:
+            self.armed_at += 10.0
+            self._armed_real = time.monotonic()
+
+    def answers_arm(self, v):
+        return v['ts_mono'] > self.armed_at
 
     def set_mode(self, m): self.mode = m
 
     def set_lamp(self, lamp, why=''):
+        if lamp not in self.LAMP_STATES or why not in self.LAMP_WHYS:
+            raise ValueError('lamp %r, why %r' % (lamp, why))
         self.lamp = (lamp, why)
         self.lamps.append(self.lamp)
 
@@ -598,9 +614,16 @@ class FakeCooling:
     def verdict(self):
         if self.stale:
             return None
+        since = None if self._armed_real is None else time.monotonic() - self._armed_real
+        if self.armed and since is not None and since < self.lag_s:
+            return {'fire_ok': True, 'hold': False, 'resume_ok': True, 'armed': False,
+                    'verdict': 'OK', 'reason': '', 'ts_mono': self.armed_at - 1.0}
+        if (self.armed and self.first and since is not None
+                and since < self.lag_s + self.first_s):
+            return dict(self.first, ts_mono=self.armed_at + 1.0)
         hold = (not self._fire_ok) if self._hold is None else self._hold
         v = {'fire_ok': self._fire_ok, 'hold': hold, 'resume_ok': not hold,
-             'armed': self.armed and self.ack,
+             'armed': self.armed and self.ack, 'ts_mono': self.armed_at + 1.0,
              'verdict': self.name, 'reason': self.reason}
         if self.ack_wait is not None:
             v['ack_wait'] = self.ack_wait
@@ -681,7 +704,9 @@ def _install_fakes():
         '_real_coolsvc', os.path.join(ROOT, 'gfhardware', 'coolsvc.py'))
     _real = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_real)
+    FakeCooling.LAMP_STATES, FakeCooling.LAMP_WHYS = _real.LAMP_STATES, _real.LAMP_WHYS
     coolsvc_mod.limits_from_header = _real.limits_from_header
+    FakeCooling.LAMP_STATES, FakeCooling.LAMP_WHYS = _real.LAMP_STATES, _real.LAMP_WHYS
     coolsvc_mod.LIMIT_TAGS = _real.LIMIT_TAGS
     coolsvc_mod.INERT_LIMIT_TAGS = _real.INERT_LIMIT_TAGS
 
@@ -6613,6 +6638,32 @@ class VerdictWaitTests(unittest.TestCase):
         self.m._verdict_wait()
         self.assertEqual(clock.elapsed, 0)
         self.assertEqual(COOL.lamps, [])
+
+    def test_the_idle_verdict_on_file_at_the_arm_is_not_the_sessions(self):
+        # The engine as it lags: for 0.3 s after the armed report the
+        # verdict on file is the idle machine's, clean. It passes nothing
+        # and shows nothing. The session's first verdict is its warm-up
+        # hold, waited out under the amber; a clean first verdict passes
+        # with nothing shown.
+        COOL.lag_s = 0.3
+        COOL.first = {'fire_ok': False, 'hold': True, 'resume_ok': False, 'armed': False,
+                      'verdict': 'WARMUP', 'reason': ''}
+        COOL.first_s = 0.4
+        t0 = time.monotonic()
+        COOL.set_armed(True)
+        self.m._verdict_wait()
+        self.assertGreaterEqual(time.monotonic() - t0, 0.7)
+        self.assertFalse(self.m._running_action_cancelled)
+        self.assertEqual(COOL.lamps, [('wait', 'cooling')],
+                         'amber for the warm-up, and nothing ahead of it')
+        del COOL.lamps[:]
+        COOL.first = None
+        self.m._ack_seen = False            # as a print's arm leaves it
+        t0 = time.monotonic()
+        COOL.set_armed(True)
+        self.m._verdict_wait()
+        self.assertGreaterEqual(time.monotonic() - t0, 0.3)
+        self.assertEqual((self.m._running_action_cancelled, COOL.lamps), (False, []))
 
     def test_an_unacknowledged_arm_does_not_start_the_run(self):
         """The verdict must answer this armed session, not the idle one

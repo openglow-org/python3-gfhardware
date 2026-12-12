@@ -213,6 +213,17 @@ class VerdictFileTests(unittest.TestCase):
         self.assertEqual((v['fire_ok'], v['hold'], v['resume_ok'], v['armed'], v['verdict']),
                          (True, False, True, True, 'OK'))
 
+    def test_a_verdict_answers_the_arm_once_stamped_after_its_report(self):
+        self.publish()
+        with mock.patch.object(self.svc, 'report'):
+            self.svc.set_armed(True)
+        self.assertFalse(self.svc.answers_arm(self.svc.verdict()),
+                         'the verdict on file at the arm')
+        time.sleep(0.002)
+        self.publish()
+        self.assertTrue(self.svc.answers_arm(self.svc.verdict()))
+        self.assertFalse(self.svc.answers_arm({'fire_ok': True}), 'no stamp, no answer')
+
     def test_a_blocking_verdict_holds(self):
         self.publish(fire_ok=False, verdict='WARMUP', hold=True,
                      reason='coolant 18.0 C under the 21.0 C start gate')

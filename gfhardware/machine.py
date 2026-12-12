@@ -848,19 +848,21 @@ class Machine(BaseMachine):
         cooling hold waited out with the latch locked, the latch unlocked,
         the press asked for, and the engine's acknowledgment of the armed
         window waited for once the press is taken (_ack_wait). With no hold
-        standing the press is asked for at once, as the GRBL controller
-        asks for it.
+        standing in the engine's first verdict for the session the press is
+        asked for at once, as the GRBL controller asks for it.
 
         A verdict that stops permitting fire, or goes missing, while the
         button is being waited for does not cancel the print: the operator
         has done nothing yet. The button wait locks the latch, stops asking,
         and hands back here; the verdict is waited on again (a missing one
         for VERDICT_STALL_GRACE_S, then it is lost and the print canceled),
-        and the latch is unlocked and the press asked for anew. The whole of
-        it is bounded: from the first time the press is asked for, the
+        and the latch is unlocked and the press asked for anew. The asking
+        is bounded: from the first time the press is asked for, the
         button's own timeout plus the hold's bound, whatever the number of
-        trips. The lid, the interlock loop, a cancel, a timeout and a
-        pending Acknowledge cancel as they do in either wait. Returns with
+        trips; the wait for the acknowledgment after a press has its own
+        budget on top (_ack_budget_s). The lid, the interlock loop, a
+        cancel, a timeout and a pending Acknowledge cancel as they do in
+        either wait. Returns with
         the press taken and the armed window acknowledged (latch unlocked)
         or the print canceled (locked).
         """
@@ -912,7 +914,11 @@ class Machine(BaseMachine):
         disarmed, job canceled. The lamp is amber while the wait waits; a
         verdict that is clean at the first look shows nothing.
 
-        A verdict with no hold that permits fire passes. The engine's
+        A verdict with no hold that permits fire passes, once it answers
+        the armed report (cooling_svc.answers_arm): the one on file at the
+        arm was computed for the idle machine, and the session's own holds
+        (the warm-up) are decided in the engine's first pass over it. Until
+        that verdict lands, under a second, nothing is shown. The engine's
         acknowledgment of the armed window (armed: the run airflow up) is
         not waited for here until the engine has given it once: it comes
         some seconds after the session opens, and is waited for after the
@@ -947,7 +953,8 @@ class Machine(BaseMachine):
             elif v is None and monotonic() - lost_since >= lost_grace_s:
                 abort = 'cooling verdict lost'
             elif (v is not None and not v.get('hold', True) and v.get('fire_ok')
-                    and (v.get('armed') or not self._ack_seen)):
+                    and (v.get('armed')
+                         or (not self._ack_seen and cooling_svc.answers_arm(v)))):
                 if v.get('armed'):
                     self._ack_seen = True
                 break
@@ -959,6 +966,14 @@ class Machine(BaseMachine):
                     abort = 'held %.0f s' % max_s if until is None else 'held past the wait for the press'
             if abort is not None:
                 break
+            if v is not None and not self._ack_seen and not cooling_svc.answers_arm(v):
+                # Computed before the armed report: neither clean nor a
+                # hold of this session's. Its successor is a pass of the
+                # engine away, and a verdict that stops coming is lost
+                # above.
+                self._run_wake.wait(.1)
+                self._run_wake.clear()
+                continue
             if not amber:
                 # Amber: the print waits on the engine, and a press does
                 # nothing.

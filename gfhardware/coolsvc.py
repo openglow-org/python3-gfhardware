@@ -128,6 +128,9 @@ class CoolingService(Thread):
         # a report built before an armed change never lands after it.
         self._send_lock = Lock()
         self._beat = time.monotonic()
+        # When the last armed report was sent (answers_arm), on the
+        # verdict's clock.
+        self._armed_at = 0.0
         self._failing = False       # the last report failed (said once per streak)
         self._mode = 'idle'
         self._profile = {}
@@ -159,6 +162,19 @@ class CoolingService(Thread):
             self.tick()             # the arm is the action thread's own beat
         self.armed = bool(armed)
         self.report()
+        if armed:
+            self._armed_at = time.clock_gettime(time.CLOCK_MONOTONIC)
+
+    def answers_arm(self, v: dict) -> bool:
+        """Whether a verdict was stamped after the last armed report was
+        sent. The engine judges a session in its own pass, up to a second
+        after the report: until then the verdict on file is the one it
+        computed for the idle machine, with none of the session's own
+        holds (the warm-up) in it."""
+        try:
+            return v['ts_mono'] > self._armed_at
+        except (KeyError, TypeError):
+            return False
 
     def set_lamp(self, lamp: str, why: str = '') -> None:
         """What the button's light says (LAMP_STATES) and why (LAMP_WHYS),
